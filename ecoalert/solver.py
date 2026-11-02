@@ -157,6 +157,12 @@ def resolver_ecoa_alert(data, verbose=False):
                     name=f"ReserveAfterMission_{d}_{g}_{t}"
                 )
 
+                # Batería mínima de salida sobre la batería proyectada b[d,t].
+                model.addConstr(
+                    b[d, t] >= data["min_salida"][(d, g, t)] * z[d, g, t],
+                    name=f"SalidaMin_{d}_{g}_{t}"
+                )
+
     # --------------------------------------------------------
     # Dinámica de batería
     # --------------------------------------------------------
@@ -173,7 +179,10 @@ def resolver_ecoa_alert(data, verbose=False):
 
     for d in D:
         for t in T:
-            model.addConstr(b[d, t] >= data["Bmin"][d], name=f"BattMin_{d}_{t}")
+            # b[d,0] la fija el simulador y puede quedar bajo el mínimo si el consumo real
+            # superó al planificado; el mínimo se exige desde t=1 (ForceCharge0 obliga a cargar).
+            if t >= 1:
+                model.addConstr(b[d, t] >= data["Bmin"][d], name=f"BattMin_{d}_{t}")
             model.addConstr(b[d, t] <= data["Bmax"][d], name=f"BattMax_{d}_{t}")
             model.addConstr(
                 batt_def[d, t] >= data["battery_target"] - b[d, t],
@@ -271,6 +280,11 @@ def resolver_ecoa_alert(data, verbose=False):
         "miss_urgent": {},
         "miss_deuda": {},
     }
+
+    # Desempeño del solver en el ciclo.
+    result["runtime_s"] = float(model.Runtime)
+    result["mip_gap"] = float(model.MIPGap) if model.SolCount > 0 else float("nan")
+    result["status"] = int(model.Status)
 
     for d in D:
         for g in G:

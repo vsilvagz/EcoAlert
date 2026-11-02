@@ -1,4 +1,5 @@
-# Riesgo histórico comunal desde registros CONAF y derivación de sectores desde el mapa de riesgo.
+# Riesgo histórico comunal desde registros CONAF y construcción de sectores de monitoreo,
+# desde el mapa de amenaza o, en backtest, desde igniciones anteriores a la temporada evaluada.
 
 import re
 import time
@@ -11,7 +12,11 @@ import requests
 from shapely.geometry import Point
 from sklearn.cluster import KMeans
 
-from ecoalert.config import CONFIG, CONFIG_MAPA, CONAF_RIESGO_PATH, MAPA_RIESGO_PATH
+from ecoalert.config import (
+    CONFIG, CONFIG_MAPA, CONAF_RIESGO_PATH, MAPA_RIESGO_PATH,
+    ESCENARIO_DIR, IGNICIONES_PATH, obtener_t0,
+)
+from ecoalert.igniciones import cargar_igniciones, inicio_temporada
 
 # Respaldo offline para asignar comuna (centro urbano aproximado).
 COMUNAS_REF = pd.DataFrame([
@@ -154,12 +159,28 @@ def asignar_comuna(sectores_gdf, usar_geocodificacion):
     return comunas
 
 
-def construir_sectores(conaf_riesgo_df):
-    capa_riesgo = cargar_capa_riesgo(
-        MAPA_RIESGO_PATH, CONFIG_MAPA["BBOX_OPERATIVO"],
-        CONFIG_MAPA["CRS_METRICO"], CONFIG_MAPA["SCORE_GRID_CODE"],
+COLUMNAS_SECTORES = [
+    "sector_id", "nombre", "comuna", "lat", "lon",
+    "riesgo_hist_base", "vulnerabilidad", "comuna_key",
+    "n_incendios_total", "sup_afectada_total_ha", "ocurrencia_norm", "dano_norm",
+    "riesgo_hist_conaf", "riesgo_mapa", "frac_con_dato_mapa", "riesgo_hist",
+    "n_celdas_cluster", "km2_alta_cluster", "km2_media_cluster",
+]
+
+
+def nombrar_sectores(sectores):
+    """Nombre legible por sector: comuna y número de núcleo cuando la comuna tiene varios."""
+    rep = sectores.groupby("comuna").cumcount() + 1
+    tot = sectores.groupby("comuna")["sector_id"].transform("count")
+    return np.where(
+        tot > 1,
+        sectores["comuna"] + " - núcleo " + rep.astype(str),
+        sectores["comuna"] + " - núcleo de riesgo",
     )
 
+
+def construir_sectores_desde_mapa(capa_riesgo, conaf_riesgo_df):
+    """Sectores desde el mapa de amenaza; riesgo histórico = mapa + índice comunal CONAF."""
     sectores_mapa = derivar_sectores_desde_mapa(capa_riesgo, CONFIG_MAPA["N_SECTORES"], CONFIG["SEED"])
 
     vals = sectores_mapa.geometry.apply(
@@ -176,14 +197,7 @@ def construir_sectores(conaf_riesgo_df):
     sectores_mapa["sector_id"] = [f"M{i + 1:02d}" for i in range(len(sectores_mapa))]
     sectores_mapa["comuna"] = asignar_comuna(sectores_mapa, CONFIG_MAPA["USAR_GEOCODIFICACION"])
     sectores_mapa["comuna_key"] = sectores_mapa["comuna"].apply(normalizar_texto).replace(ALIAS_COMUNA)
-
-    rep = sectores_mapa.groupby("comuna").cumcount() + 1
-    tot = sectores_mapa.groupby("comuna")["sector_id"].transform("count")
-    sectores_mapa["nombre"] = np.where(
-        tot > 1,
-        sectores_mapa["comuna"] + " - núcleo " + rep.astype(str),
-        sectores_mapa["comuna"] + " - núcleo de riesgo",
-    )
+    sectores_mapa["nombre"] = nombrar_sectores(sectores_mapa)
 
     # Riesgo comunal CONAF consolidado + mezcla con el índice del mapa.
     conaf_consolidado_df = consolidar_conaf(conaf_riesgo_df)
@@ -198,18 +212,134 @@ def construir_sectores(conaf_riesgo_df):
         CONFIG_MAPA["PESO_MAPA"] * sectores_mapa["riesgo_mapa"]
         + CONFIG_MAPA["PESO_COMUNAL"] * sectores_mapa["riesgo_hist_conaf"]
     ).clip(0, 1)
-
     sectores_mapa["vulnerabilidad"] = (
         sectores_mapa["comuna_key"].map(VULNERABILIDAD_COMUNA_REF)
         .fillna(CONFIG_MAPA["VULNERABILIDAD_DEFAULT"]).round(2)
     )
+    return pd.DataFrame(sectores_mapa.drop(columns="geometry"))[COLUMNAS_SECTORES]
 
-    sectores_df = pd.DataFrame(sectores_mapa.drop(columns="geometry"))[[
-        "sector_id", "nombre", "comuna", "lat", "lon",
-        "riesgo_hist_base", "vulnerabilidad", "comuna_key",
-        "n_incendios_total", "sup_afectada_total_ha", "ocurrencia_norm", "dano_norm",
-        "riesgo_hist_conaf", "riesgo_mapa", "frac_con_dato_mapa", "riesgo_hist",
-        "n_celdas_cluster", "km2_alta_cluster", "km2_media_cluster",
-    ]]
 
-    return sectores_df, capa_riesgo
+def construir_sectores_desde_igniciones(igniciones_previas):
+    """
+    Sectores y riesgo a partir de igniciones anteriores a la temporada evaluada: K-means
+    sobre los puntos de ignición y riesgo proporcional a las igniciones dentro del radio.
+    """
+    bbox = CONFIG_MAPA["BBOX_OPERATIVO"]
+    previas = igniciones_previas[
+        igniciones_previas["lon"].between(bbox[0], bbox[2])
+        & igniciones_previas["lat"].between(bbox[1], bbox[3])
+    ]
+    if len(previas) < CONFIG_MAPA["N_SECTORES"]:
+        raise ValueError(
+            f"Solo hay {len(previas)} igniciones previas en el área operativa; "
+            f"no alcanzan para {CONFIG_MAPA['N_SECTORES']} sectores."
+        )
+
+    pts = gpd.GeoSeries(gpd.points_from_xy(previas["lon"], previas["lat"]), crs=4326)
+    pts = pts.to_crs(CONFIG_MAPA["CRS_METRICO"])
+    X = np.c_[pts.x.values, pts.y.values]
+    km = KMeans(n_clusters=CONFIG_MAPA["N_SECTORES"], random_state=CONFIG["SEED"], n_init=20).fit(X)
+
+    radio = CONFIG_MAPA["RADIO_OPERATIVO_M"]
+    conteos = np.array([
+        int((np.hypot(X[:, 0] - cx, X[:, 1] - cy) <= radio).sum())
+        for cx, cy in km.cluster_centers_
+    ])
+    centros = gpd.GeoSeries(
+        gpd.points_from_xy(km.cluster_centers_[:, 0], km.cluster_centers_[:, 1]),
+        crs=CONFIG_MAPA["CRS_METRICO"],
+    ).to_crs(4326)
+
+    sectores = pd.DataFrame({
+        "lat": centros.y.round(4).values,
+        "lon": centros.x.round(4).values,
+        "n_igniciones_previas": conteos,
+        "riesgo_mapa": conteos / max(conteos.max(), 1),
+    }).sort_values("riesgo_mapa", ascending=False).reset_index(drop=True)
+
+    sectores["sector_id"] = [f"M{i + 1:02d}" for i in range(len(sectores))]
+    sectores["comuna"] = [comuna_mas_cercana(r.lat, r.lon) for r in sectores.itertuples()]
+    sectores["comuna_key"] = sectores["comuna"].apply(normalizar_texto).replace(ALIAS_COMUNA)
+    sectores["nombre"] = nombrar_sectores(sectores)
+    sectores["riesgo_hist_base"] = sectores["riesgo_mapa"]
+    # Sin índice comunal: el CSV comunal incluye temporadas posteriores a T0.
+    sectores["riesgo_hist"] = sectores["riesgo_mapa"]
+    sectores["vulnerabilidad"] = (
+        sectores["comuna_key"].map(VULNERABILIDAD_COMUNA_REF)
+        .fillna(CONFIG_MAPA["VULNERABILIDAD_DEFAULT"]).round(2)
+    )
+    for c in COLUMNAS_SECTORES:
+        if c not in sectores:
+            sectores[c] = np.nan
+    return sectores[COLUMNAS_SECTORES + ["n_igniciones_previas"]]
+
+
+def evaluar_fuga_capas(t0, config):
+    """True si las capas de riesgo pueden incluir incendios posteriores a T0."""
+    temporadas_capa = config["TEMPORADAS_CAPA_AMENAZA"]
+    fin_capa = (
+        pd.Timestamp(year=int(temporadas_capa[1][-4:]), month=6, day=30)
+        if temporadas_capa else None
+    )
+    fin_comunal = pd.Timestamp(year=config["ANIO_FIN_RIESGO_COMUNAL"], month=12, day=31)
+    return fin_capa is None or t0 <= fin_capa or t0 <= fin_comunal
+
+
+def construir_sectores(conaf_riesgo_df, config=CONFIG):
+    """
+    Construye los sectores de monitoreo según el modo de ejecución.
+
+    - Backtest con registro de igniciones: sectores y riesgo desde igniciones anteriores a la
+      temporada de T0; se guardan en ESCENARIO_DIR/sectores_backtest_<temporada>.csv.
+    - En otro caso: sectores desde el mapa de amenaza; se guardan en ESCENARIO_DIR/sectores.csv
+      y, si existen, se leen desde ahí para no repetir K-means ni geocodificación.
+    """
+    capa_riesgo = cargar_capa_riesgo(
+        MAPA_RIESGO_PATH, CONFIG_MAPA["BBOX_OPERATIVO"],
+        CONFIG_MAPA["CRS_METRICO"], CONFIG_MAPA["SCORE_GRID_CODE"],
+    )
+    igniciones_hist = cargar_igniciones(IGNICIONES_PATH)
+    usar_congelado = config["USAR_ESCENARIO_CONGELADO"]
+    advertencias = []
+    posible_fuga = False
+
+    if config["MODO"] == "backtest" and igniciones_hist is not None:
+        corte = inicio_temporada(obtener_t0(config))
+        temporada = f"{corte.year}-{corte.year + 1}"
+        sectores_path = ESCENARIO_DIR / f"sectores_backtest_{temporada}.csv"
+        if usar_congelado and sectores_path.exists():
+            sectores_df = pd.read_csv(sectores_path)
+        else:
+            sectores_df = construir_sectores_desde_igniciones(igniciones_hist[igniciones_hist["inicio"] < corte])
+            ESCENARIO_DIR.mkdir(parents=True, exist_ok=True)
+            sectores_df.to_csv(sectores_path, index=False)
+        fuente_riesgo = f"igniciones anteriores a {corte.date()} (temporada evaluada {temporada})"
+    else:
+        sectores_path = ESCENARIO_DIR / "sectores.csv"
+        if usar_congelado and sectores_path.exists():
+            sectores_df = pd.read_csv(sectores_path)
+            fuente_riesgo = f"escenario congelado ({sectores_path.parent.name}/{sectores_path.name})"
+        else:
+            sectores_df = construir_sectores_desde_mapa(capa_riesgo, conaf_riesgo_df)
+            if usar_congelado:
+                ESCENARIO_DIR.mkdir(parents=True, exist_ok=True)
+                sectores_df.to_csv(sectores_path, index=False)
+            fuente_riesgo = "mapa de amenaza SENAPRED/CONAF + índice comunal CONAF 1985-2024"
+
+        if config["MODO"] == "backtest":
+            posible_fuga = evaluar_fuga_capas(obtener_t0(config), config)
+            if posible_fuga:
+                advertencias.append(
+                    "Las capas de riesgo y la ubicación de los sectores pueden incluir incendios "
+                    "del período evaluado. Con un registro de igniciones en data/igniciones.csv "
+                    "se reconstruyen solo con temporadas anteriores."
+                )
+
+    return {
+        "sectores_df": sectores_df,
+        "capa_riesgo": capa_riesgo,
+        "igniciones_hist": igniciones_hist,
+        "fuente_riesgo": fuente_riesgo,
+        "posible_fuga": posible_fuga,
+        "advertencias": advertencias,
+    }

@@ -15,6 +15,14 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R * math.asin(math.sqrt(a))
 
 
+def distancia_km(lat1, lon1, lat2, lon2):
+    """Distancia haversine vectorizada en km; acepta escalares o arreglos."""
+    lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return 2 * 6371.0 * np.arcsin(np.sqrt(a))
+
+
 def construir_nodos(sectores_df, hubs_df):
     sector_nodes = sectores_df.rename(columns={"sector_id": "node_id"}).copy()
     sector_nodes["node_type"] = "sector"
@@ -39,6 +47,11 @@ def construir_distancias(nodes_df):
                 "dist_km": haversine_km(a["lat"], a["lon"], b["lat"], b["lon"])
             })
     return pd.DataFrame(rows)
+
+
+def construir_dist_lookup(dist_df):
+    """Diccionario {(i, j): km} que se calcula una vez y se reutiliza en cada ciclo."""
+    return {(r.i, r.j): r.dist_km for r in dist_df.itertuples(index=False)}
 
 
 def crear_estado_inicial(drones_df, sectores_df):

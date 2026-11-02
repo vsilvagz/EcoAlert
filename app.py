@@ -1,10 +1,12 @@
 # Punto de entrada de la app Streamlit: barra lateral, pestañas y orquestación de la simulación.
 
 import contextlib
+import datetime
 import io
 import os
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from ecoalert.config import CONFIG
@@ -34,33 +36,38 @@ TABLAS = {
     "Acciones de drones": ("acciones_df", "acciones_drones.csv"),
     "Estado de drones por ciclo": ("drones_estado_df", "estado_drones_por_k.csv"),
     "Estado de sectores por ciclo": ("sectores_estado_df", "estado_sectores_por_k.csv"),
-    "Eventos simulados": ("eventos_df", "eventos_simulados.csv"),
+    "Detecciones por ciclo": ("eventos_df", "eventos_simulados.csv"),
+    "Igniciones evaluadas": ("igniciones_eval_df", "igniciones_evaluadas.csv"),
+    "Salidas ejecutadas": ("salidas_df", "salidas_ejecutadas.csv"),
+    "Métricas de resultado": ("metricas_resultado_df", "metricas_resultado.csv"),
     "Métricas operativas": ("metricas_df", "metricas_operativas.csv"),
     "Sectores con riesgo CONAF": ("sectores_df", "sectores_con_riesgo_conaf.csv"),
     "Estaciones de carga": ("hubs_df", "estaciones_carga.csv"),
     "Flota simulada": ("drones_df", "drones_simulados.csv"),
     "Pronóstico climático usado": ("clima_df", "clima_pronostico_usado.csv"),
+    "Clima observado usado": ("clima_obs_df", "clima_observado_usado.csv"),
     "Riesgo histórico CONAF por comuna": ("conaf_riesgo_df", "riesgo_historico_conaf_por_comuna.csv"),
 }
 
 
-@st.cache_data(show_spinner="Construyendo escenario: riesgo CONAF, sectores y estaciones de carga...")
-def obtener_escenario():
-    return construir_escenario()
+@st.cache_data(show_spinner="Construyendo escenario: riesgo, sectores y estaciones de carga...")
+def obtener_escenario(modo, t0):
+    return construir_escenario({**CONFIG, "MODO": modo, "T0": t0})
 
 
-@st.cache_data(show_spinner="Obteniendo pronóstico climático...", ttl=3600)
-def obtener_clima(_sectores_df, k_sim, usar_openmeteo):
-    config = {**CONFIG, "K_SIM": k_sim}
+@st.cache_data(show_spinner="Obteniendo clima...", ttl=3600)
+def obtener_clima(_sectores_df, k_sim, usar_openmeteo, modo, t0, fuente_pronostico):
+    # modo, t0 y fuente_pronostico forman parte de la clave de caché.
+    config = {**CONFIG, "K_SIM": k_sim, "MODO": modo, "T0": t0, "FUENTE_PRONOSTICO_BACKTEST": fuente_pronostico}
     salida = io.StringIO()
     with contextlib.redirect_stdout(salida):
-        clima_df = construir_clima_df(_sectores_df, config, usar_openmeteo=usar_openmeteo)
-    sintetico = (not usar_openmeteo) or ("sintética" in salida.getvalue())
-    return clima_df, sintetico
+        clima_df, clima_obs_df, fuente = construir_clima_df(_sectores_df, config, usar_openmeteo=usar_openmeteo)
+    return clima_df, clima_obs_df, fuente
 
 
 @st.cache_data(show_spinner="Dibujando mapa de riesgo...")
-def obtener_html_mapa_riesgo(_capa_riesgo, _sectores_df):
+def obtener_html_mapa_riesgo(_capa_riesgo, _sectores_df, clave):
+    # clave = (modo, T0): identifica el escenario en la caché.
     return mapa_riesgo(_capa_riesgo, _sectores_df).get_root().render()
 
 
@@ -91,8 +98,23 @@ def selector_ciclo(clave, k_max, inicial=0):
 with st.sidebar:
     st.header("Simulación")
 
+    modo_txt = st.radio("Modo", ["Operación (pronóstico actual)", "Backtest (período pasado)"])
+    modo = "backtest" if modo_txt.startswith("Backtest") else "operacion"
+    t0 = None
+    fuente_pronostico = CONFIG["FUENTE_PRONOSTICO_BACKTEST"]
+    if modo == "backtest":
+        fecha_t0 = st.date_input("Fecha de inicio (T0)", datetime.date(2024, 2, 1))
+        hora_t0 = st.number_input("Hora de inicio", 0, 23, 0)
+        t0 = f"{fecha_t0:%Y-%m-%d} {int(hora_t0):02d}:00"
+        fuente_pronostico = st.selectbox(
+            "Pronóstico que usa la política",
+            ["historical_forecast", "previous_day1"],
+            help="historical_forecast: primeras horas de cada corrida archivada. "
+                 "previous_day1: pronóstico emitido 24 h antes.",
+        )
+
     k_sim = st.slider("Ciclos (horas operacionales)", 6, 72, CONFIG["K_SIM"])
-    fuente = st.radio("Fuente climática", ["Open-Meteo (pronóstico)", "Simulada (contingencia)"])
+    fuente = st.radio("Fuente climática", ["Open-Meteo", "Simulada (contingencia)"])
 
     st.subheader("Pesos de prioridad")
     peso_hist = st.slider("Riesgo histórico CONAF", 0.0, 1.0, CONFIG["PESO_RIESGO_HIST"], 0.01)
@@ -108,13 +130,16 @@ with st.sidebar:
             nueva_simulacion(cargar_simulacion())
 
 if ejecutar:
-    escenario = obtener_escenario()
-    clima_df, clima_sintetico = obtener_clima(
-        escenario["sectores_df"], k_sim, fuente.startswith("Open-Meteo")
+    escenario = obtener_escenario(modo, t0)
+    clima_df, clima_obs_df, fuente_clima = obtener_clima(
+        escenario["sectores_df"], k_sim, fuente.startswith("Open-Meteo"), modo, t0, fuente_pronostico
     )
 
     config = {
         **CONFIG,
+        "MODO": modo,
+        "T0": t0,
+        "FUENTE_PRONOSTICO_BACKTEST": fuente_pronostico,
         "K_SIM": k_sim,
         "PESO_RIESGO_HIST": peso_hist,
         "PESO_RIESGO_CLIMA": peso_clima,
@@ -127,20 +152,10 @@ if ejecutar:
     def progreso(i, n):
         barra.progress(i / n, text=f"Resolviendo ciclo {i} de {n}")
 
-    snapshots = simular_horizonte_rodante(
-        config,
-        escenario["drones_df"],
-        escenario["sectores_df"],
-        escenario["hubs_df"],
-        escenario["nodes_df"],
-        escenario["dist_df"],
-        clima_df,
-        progreso=progreso,
-    )
+    salida_sim = simular_horizonte_rodante(config, escenario, clima_df, clima_obs_df, progreso=progreso)
     barra.empty()
 
-    res = consolidar_resultados(snapshots, escenario, clima_df, config)
-    res["clima_sintetico"] = clima_sintetico
+    res = consolidar_resultados(salida_sim, escenario, clima_df, clima_obs_df, fuente_clima, config)
     guardar_simulacion(res)
     nueva_simulacion(res)
 
@@ -154,17 +169,40 @@ snapshots = res["snapshots"]
 metricas_df = res["metricas_df"]
 k_max = len(snapshots) - 1
 
-clima_txt = "serie climática sintética" if res.get("clima_sintetico") else "pronóstico Open-Meteo"
 st.caption(
-    f"{len(snapshots)} ciclos · {snapshots[0]['datetime']} → {snapshots[-1]['datetime']} · Clima: {clima_txt}"
+    f"Modo {res['config']['MODO']} · {len(snapshots)} ciclos · "
+    f"{snapshots[0]['datetime']} → {snapshots[-1]['datetime']}"
+)
+st.caption(
+    f"Clima: {res['fuente_clima']} · Igniciones: {res['fuente_igniciones']} · "
+    f"Sectores y riesgo: {res['fuente_riesgo']}"
+)
+for advertencia in res.get("advertencias", []):
+    st.warning(advertencia)
+
+# Métricas de resultado sobre igniciones
+mr = res["metricas_resultado_df"].iloc[0]
+r1, r2, r3, r4, r5 = st.columns(5)
+r1.metric("Igniciones evaluadas", int(mr["igniciones_evaluadas"]))
+r2.metric("Alcanzabilidad", f"{mr['alcanzabilidad']:.0%}" if pd.notna(mr["alcanzabilidad"]) else "—")
+r3.metric(
+    "Tasa de detección",
+    f"{mr['tasa_deteccion']:.0%}" if pd.notna(mr["tasa_deteccion"]) else "—",
+    help=(f"IC 95 %: {mr['ic95_inf']:.0%}–{mr['ic95_sup']:.0%}" if pd.notna(mr["ic95_inf"]) else None),
+)
+r4.metric("Latencia mediana", f"{mr['latencia_mediana_min']:.0f} min" if pd.notna(mr["latencia_mediana_min"]) else "—")
+r5.metric(
+    "Antes que la detección registrada",
+    f"{mr['pct_antes_que_conaf']:.0%}" if pd.notna(mr["pct_antes_que_conaf"]) else "—",
 )
 
+# Métricas de proceso
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Cobertura prioritaria (prom.)", f"{metricas_df['cobertura_prioritaria'].mean():.0%}")
+c1.metric("Cobertura de riesgo (prom.)", f"{metricas_df['cobertura_riesgo_ref'].mean():.0%}")
 c2.metric("Vuelos de monitoreo", int(metricas_df["vuelos"].sum()))
-c3.metric("Cargas", int(metricas_df["cargas"].sum()))
+c3.metric("Cancelados por clima", int(metricas_df["vuelos_cancelados_clima"].sum()))
 c4.metric("Batería mínima", f"{metricas_df['bateria_minima'].min():.0f}%")
-c5.metric("Indicios de incendio", int(metricas_df["eventos"].sum()))
+c5.metric("Detecciones", int(metricas_df["detecciones"].sum()))
 
 tab_mapa, tab_panel, tab_metricas, tab_riesgo, tab_datos = st.tabs(
     ["Mapa operativo", "Panel técnico", "Métricas", "Mapa de riesgo", "Datos"]
@@ -199,7 +237,11 @@ with tab_metricas:
 with tab_riesgo:
     if st.toggle("Mostrar mapa de riesgo (amenaza CONAF/SENAPRED)"):
         st.iframe(
-            obtener_html_mapa_riesgo(obtener_escenario()["capa_riesgo"], res["sectores_df"]),
+            obtener_html_mapa_riesgo(
+                obtener_escenario(res["config"]["MODO"], res["config"]["T0"])["capa_riesgo"],
+                res["sectores_df"],
+                (res["config"]["MODO"], res["config"]["T0"]),
+            ),
             height=650,
         )
 

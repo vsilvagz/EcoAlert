@@ -3,6 +3,7 @@
 import copy
 
 import numpy as np
+import pandas as pd
 
 
 def calcular_boost_abandono(age_min, config):
@@ -53,14 +54,16 @@ def calcular_prioridad_operacional(row, age_min, config):
     }
 
 
-def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_df, clima_df, config):
-    times = sorted(clima_df["datetime"].unique())
+def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_df, clima_df, config,
+                     dist_lookup=None):
+    # El ciclo k corresponde a la hora T0 + k, donde T0 es la primera hora del pronóstico.
     HORIZON = config["HORIZON"]
-
-    if k + HORIZON > len(times):
-        raise ValueError(f"No hay suficientes horas climáticas para k={k} con HORIZON={HORIZON}.")
-
-    horizon_times = times[k:k + HORIZON]
+    t_inicio = pd.Timestamp(clima_df["datetime"].min())
+    horizon_times = [t_inicio + pd.Timedelta(hours=k + i) for i in range(HORIZON)]
+    disponibles = set(pd.to_datetime(clima_df["datetime"].unique()))
+    faltantes = [t for t in horizon_times if t not in disponibles]
+    if faltantes:
+        raise ValueError(f"Faltan horas de pronóstico para k={k}: {faltantes[:3]}")
 
     D = drones_df["drone_id"].tolist()
     G = sectores_df["sector_id"].tolist()
@@ -69,7 +72,8 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
     T = list(range(HORIZON))
     Tm = list(range(HORIZON - 1))
 
-    dist_lookup = {(r.i, r.j): r.dist_km for _, r in dist_df.iterrows()}
+    if dist_lookup is None:
+        dist_lookup = {(r.i, r.j): r.dist_km for r in dist_df.itertuples(index=False)}
 
     # --------------------------------------------------------
     # SLA técnico por sector
@@ -149,6 +153,7 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
     sortie_time = {}
     sortie_dist = {}
     energy = {}
+    min_salida_k = {}  # batería mínima de salida por (dron, sector, t)
 
     coverage_count = {}
     feasible_drones = {}
@@ -217,15 +222,25 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
                     else config["BATERIA_MIN_SALIDA_NORMAL"]
                 )
 
-                ok = (
+                # Autonomía y clima valen para todo el horizonte. Las condiciones que dependen
+                # del estado actual (batería, descanso, carga forzada) solo se evalúan en t=0;
+                # para t>=1 la batería la controla el MILP (restricción SalidaMin).
+                ok_fisico = (
                     tiempo_min <= 0.95 * autonomy
                     and viento <= config["MAX_WIND_KMH"]
                     and precip <= config["MAX_PRECIP_MM"]
-                    and b0 >= min_salida
-                    and b0 - consumo >= config["BATERIA_RESERVA_POST_MISION"]
-                    and force_rest0[d] == 0
-                    and force_charge0[d] == 0
                 )
+                if t == 0:
+                    ok = (
+                        ok_fisico
+                        and b0 >= min_salida
+                        and b0 - consumo >= config["BATERIA_RESERVA_POST_MISION"]
+                        and force_rest0[d] == 0
+                        and force_charge0[d] == 0
+                    )
+                else:
+                    ok = ok_fisico
+                min_salida_k[(d, g, t)] = float(min_salida)
 
                 flyOK[(d, g, t)] = 1 if ok else 0
                 sortie_dist[(d, g, t)] = float(round_dist)
@@ -358,5 +373,6 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
         "gamma_deuda_miss": config["GAMMA_DEUDA_NO_ATENDIDA"],
         "battery_target": config["BATERIA_OBJETIVO_OPERACIONAL"],
         "battery_reserve": config["BATERIA_RESERVA_POST_MISION"],
-        "priority_threshold": config["PRIORITY_THRESHOLD"]
+        "priority_threshold": config["PRIORITY_THRESHOLD"],
+        "min_salida": min_salida_k,
     }

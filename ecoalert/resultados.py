@@ -1,4 +1,4 @@
-# Tablas de resultados, métricas operativas y exportación a CSV.
+# Tablas de resultados, métricas de proceso y de resultado, y exportación a CSV.
 
 import os
 import pickle
@@ -21,10 +21,12 @@ def construir_tablas_resultados(snapshots):
                 "datetime": dt,
                 "dron": a["dron"],
                 "accion": a["tipo"],
+                "accion_ejecutada": estado_post["accion_previa"][a["dron"]],
                 "desde": a["desde"],
                 "sector": a["sector"],
                 "retorno": a["retorno"],
                 "carga_en": a["carga_en"],
+                "bateria_plan_%": snap.get("bateria_plan", {}).get(a["dron"], np.nan),
                 "bateria_post_%": estado_post["bateria"][a["dron"]],
             })
 
@@ -87,7 +89,9 @@ def calcular_metricas(snapshots):
         D, G = data["D"], data["G"]
         acciones = result["actions"]
 
-        monitoreados = [g for g in G if result["y"][(g, 0)] > 0.5]
+        # Sectores visitados por salidas que el simulador ejecutó (no las planificadas).
+        salidas_snap = snap.get("salidas", [])
+        monitoreados = sorted({s["sector"] for s in salidas_snap if not s["cancelada_clima"]})
         prioritarios = [g for g in G if data["w"][(g, 0)] >= data["priority_threshold"]]
         prioritarios_mon = [g for g in monitoreados if g in prioritarios]
 
@@ -134,17 +138,93 @@ def calcular_metricas(snapshots):
             "drones_bajo_45": sum(1 for v in bat_vals if v < 45),
             "eventos": len(snap["eventos"])
         })
+
+        # Cobertura de referencia, independiente de los pesos de prioridad:
+        # riesgo_ref = 0,5·riesgo histórico + 0,5·riesgo climático observado.
+        riesgo_obs = snap.get("riesgo_clima_obs", {})
+        riesgo_ref = {
+            g: 0.5 * data["priority_components"][(g, 0)]["riesgo_hist"]
+               + 0.5 * riesgo_obs.get(g, data["priority_components"][(g, 0)]["riesgo_climatico"])
+            for g in G
+        }
+        total_ref = sum(riesgo_ref.values())
+        rows[-1].update({
+            "cobertura_riesgo_ref": sum(riesgo_ref[g] for g in monitoreados) / total_ref if total_ref > 0 else np.nan,
+            "vuelos_cancelados_clima": sum(1 for s in salidas_snap if s["cancelada_clima"]),
+            "drones_bajo_bateria_min": sum(1 for d in D if estado_post["bateria"][d] < data["Bmin"][d]),
+            "salidas_sin_bateria": sum(1 for s in salidas_snap if s.get("sin_bateria")),
+            "error_bateria_max_pct": (
+                max(abs(estado_post["bateria"][d] - snap["bateria_plan"][d]) for d in D)
+                if "bateria_plan" in snap else np.nan
+            ),
+            "detecciones": len(snap["eventos"]),
+            "solver_s": result.get("runtime_s", np.nan),
+        })
     return pd.DataFrame(rows)
 
 
-def consolidar_resultados(snapshots, escenario, clima_df, config):
+def intervalo_wilson(x, n, z=1.96):
+    """Intervalo de confianza de Wilson para una proporción x/n."""
+    if n == 0:
+        return (np.nan, np.nan)
+    p = x / n
+    centro = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    radio = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    return (centro - radio, centro + radio)
+
+
+def calcular_metricas_resultado(igniciones_eval_df, fuente_igniciones, posible_fuga):
+    """
+    Métricas sobre igniciones con ventana de detección completa: alcanzabilidad, tasa de
+    detección con IC 95 %, latencia y anticipación frente a la hora de detección registrada.
+    """
+    ev = igniciones_eval_df[igniciones_eval_df["ventana_completa"].astype(bool)]
+    n = len(ev)
+    det = ev[ev["detectada"]]
+    ic = intervalo_wilson(len(det), n)
+    con_conaf = det["anticipacion_conaf_min"].dropna()
+    sup = pd.to_numeric(ev["superficie_ha"], errors="coerce")
+    return pd.DataFrame([{
+        "fuente_igniciones": fuente_igniciones,
+        "igniciones_evaluadas": n,
+        "igniciones_censuradas": int((~igniciones_eval_df["ventana_completa"].astype(bool)).sum()),
+        "alcanzabilidad": ev["alcanzable"].mean() if n else np.nan,
+        "tasa_deteccion": len(det) / n if n else np.nan,
+        "ic95_inf": ic[0],
+        "ic95_sup": ic[1],
+        "deteccion_primera_hora": (det["latencia_min"] <= 60).sum() / n if n else np.nan,
+        "latencia_mediana_min": det["latencia_min"].median() if len(det) else np.nan,
+        "latencia_p90_min": det["latencia_min"].quantile(0.9) if len(det) else np.nan,
+        "pct_antes_que_conaf": (con_conaf > 0).mean() if len(con_conaf) else np.nan,
+        "anticipacion_mediana_min": con_conaf.median() if len(con_conaf) else np.nan,
+        "deteccion_ponderada_superficie": (
+            sup[ev["detectada"]].sum() / sup.sum() if sup.notna().any() and sup.sum() > 0 else np.nan
+        ),
+        "posible_fuga_capas": posible_fuga,
+    }])
+
+
+def consolidar_resultados(salida_sim, escenario, clima_df, clima_obs_df, fuente_clima, config):
+    snapshots = salida_sim["snapshots"]
     acciones_df, drones_estado_df, sectores_estado_df, eventos_df = construir_tablas_resultados(snapshots)
     metricas_df = calcular_metricas(snapshots)
+    metricas_resultado_df = calcular_metricas_resultado(
+        salida_sim["igniciones_eval_df"], salida_sim["fuente_igniciones"], escenario["posible_fuga"]
+    )
 
     return {
         "config": config,
         "snapshots": snapshots,
         "clima_df": clima_df,
+        "clima_obs_df": clima_obs_df,
+        "fuente_clima": fuente_clima,
+        "fuente_riesgo": escenario["fuente_riesgo"],
+        "fuente_igniciones": salida_sim["fuente_igniciones"],
+        "posible_fuga": escenario["posible_fuga"],
+        "advertencias": escenario["advertencias"],
+        "igniciones_eval_df": salida_sim["igniciones_eval_df"],
+        "salidas_df": salida_sim["salidas_df"],
+        "metricas_resultado_df": metricas_resultado_df,
         "sectores_df": escenario["sectores_df"],
         "hubs_df": escenario["hubs_df"],
         "drones_df": escenario["drones_df"],
@@ -172,6 +252,9 @@ def exportar_resultados(res):
     res["sectores_estado_df"].to_csv(os.path.join(CSV_DIR, "estado_sectores_por_k.csv"), index=False)
     res["eventos_df"].to_csv(os.path.join(CSV_DIR, "eventos_simulados.csv"), index=False)
     res["metricas_df"].to_csv(os.path.join(CSV_DIR, "metricas_operativas.csv"), index=False)
+    res["salidas_df"].to_csv(os.path.join(CSV_DIR, "salidas_ejecutadas.csv"), index=False)
+    res["igniciones_eval_df"].to_csv(os.path.join(CSV_DIR, "igniciones_evaluadas.csv"), index=False)
+    res["metricas_resultado_df"].to_csv(os.path.join(CSV_DIR, "metricas_resultado.csv"), index=False)
 
     # ------------------------------------------------------------
     # Exportar datos usados
@@ -181,34 +264,44 @@ def exportar_resultados(res):
     res["hubs_df"].to_csv(os.path.join(CSV_DIR, "estaciones_carga.csv"), index=False)
     res["drones_df"].to_csv(os.path.join(CSV_DIR, "drones_simulados.csv"), index=False)
     res["clima_df"].to_csv(os.path.join(CSV_DIR, "clima_pronostico_usado.csv"), index=False)
+    res["clima_obs_df"].to_csv(os.path.join(CSV_DIR, "clima_observado_usado.csv"), index=False)
     res["conaf_riesgo_df"].to_csv(os.path.join(CSV_DIR, "riesgo_historico_conaf_por_comuna.csv"), index=False)
 
     # ------------------------------------------------------------
     # README
     # ------------------------------------------------------------
 
+    config = res["config"]
     readme_text = f"""EcoAlert — Resultados de la simulación
 
-    Carpeta:
-    resultados → 01_csv
+Carpeta:
+resultados → 01_csv
 
-    Contenido:
-    - acciones_drones.csv: decisiones del solver por ciclo k y dron.
-    - estado_drones_por_k.csv: batería y estado de cada dron por ciclo.
-    - estado_sectores_por_k.csv: prioridad, clima y tiempo sin vigilancia por sector.
-    - eventos_simulados.csv: indicios de incendio simulados.
-    - metricas_operativas.csv: métricas operativas simuladas.
-    - sectores_con_riesgo_conaf.csv: sectores con riesgo histórico asignado desde CONAF.
-    - estaciones_carga.csv: estaciones de carga usadas en la simulación.
-    - drones_simulados.csv: parámetros de la flota simulada.
-    - clima_pronostico_usado.csv: pronóstico horario utilizado como horizonte climático.
-    - riesgo_historico_conaf_por_comuna.csv: indicador territorial calculado desde registros CONAF.
+Contenido:
+- acciones_drones.csv: decisión del solver y acción ejecutada por ciclo k y dron.
+- estado_drones_por_k.csv: batería de cada dron por ciclo.
+- estado_sectores_por_k.csv: prioridad, clima y tiempo sin vigilancia por sector.
+- eventos_simulados.csv: detecciones de igniciones por ciclo.
+- metricas_operativas.csv: métricas de proceso por ciclo.
+- metricas_resultado.csv: tasa de detección, latencia y anticipación frente a la detección registrada.
+- igniciones_evaluadas.csv: igniciones del período, si eran alcanzables y si se detectaron.
+- salidas_ejecutadas.csv: salidas del simulador, con viento y consumo pronosticados y observados.
+- sectores_con_riesgo_conaf.csv: sectores con riesgo histórico asignado.
+- estaciones_carga.csv: estaciones de carga usadas en la simulación.
+- drones_simulados.csv: parámetros de la flota simulada.
+- clima_pronostico_usado.csv: pronóstico horario que usó la política.
+- clima_observado_usado.csv: clima con que avanzó el simulador.
+- riesgo_historico_conaf_por_comuna.csv: indicador territorial calculado desde registros CONAF.
 
-    Modo climático usado: {CONFIG['CLIMATE_MODE']}
+Modo: {config['MODO']} | Inicio: {res['clima_df']['datetime'].min()}
+Clima: {res['fuente_clima']}
+Igniciones: {res['fuente_igniciones']}
+Sectores y riesgo: {res['fuente_riesgo']}
+Posible fuga de información en las capas de riesgo: {res['posible_fuga']}
 
-    Nota:
-    La visualización principal del mapa se revisa en la app Streamlit, usando el selector de ciclo k.
-    """
+Nota:
+La visualización principal del mapa se revisa en la app Streamlit, usando el selector de ciclo k.
+"""
 
     with open(os.path.join(RESULTS_DIR, "README_resultados.txt"), "w", encoding="utf-8") as f:
         f.write(readme_text)

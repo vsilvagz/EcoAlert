@@ -1,8 +1,20 @@
-# Pronóstico horario (Open-Meteo o simulado) y cálculo del riesgo climático por sector.
+# Clima horario por sector y riesgo climático.
+# En operación, la política y el simulador usan el pronóstico actual de Open-Meteo.
+# En backtest, la política usa un pronóstico archivado y el simulador el reanálisis ERA5.
 
 import numpy as np
 import pandas as pd
 import requests
+
+from ecoalert.config import obtener_t0
+
+VARIABLES_HORARIAS = [
+    "temperature_2m", "relative_humidity_2m", "wind_speed_10m", "precipitation", "surface_pressure",
+]
+COLUMNAS_CLIMA = ["temperatura", "humedad", "viento", "precipitacion", "presion"]
+URL_HISTORICAL_FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+URL_PREVIOUS_RUNS = "https://previous-runs-api.open-meteo.com/v1/forecast"
+URL_ERA5 = "https://archive-api.open-meteo.com/v1/archive"
 
 
 def _clima_df_desde_hourly(hourly, sector):
@@ -55,7 +67,7 @@ def generar_clima_simulado(sectores_df, config, seed=11):
     rng = np.random.default_rng(seed)
 
     n_horas = config["K_SIM"] + config["HORIZON"] + 4
-    start = pd.Timestamp.now(tz=config["TIMEZONE"]).floor("h").tz_localize(None)
+    start = obtener_t0(config)
     times = pd.date_range(start=start, periods=n_horas, freq="h")
 
     rows = []
@@ -84,7 +96,9 @@ def generar_clima_simulado(sectores_df, config, seed=11):
                 "presion": float(np.clip(presion, 980, 1035)),
             })
 
-    return pd.DataFrame(rows)
+    clima = pd.DataFrame(rows)
+    clima.attrs["sintetico"] = True
+    return clima
 
 
 def cargar_clima(sectores_df, config, usar_openmeteo=True):
@@ -110,12 +124,8 @@ def cargar_clima(sectores_df, config, usar_openmeteo=True):
             clima = pd.concat(dfs, ignore_index=True)
             clima = clima.sort_values(["datetime", "sector_id"]).reset_index(drop=True)
 
-            # Se trabaja desde la hora actual local en adelante.
-            ahora_local = pd.Timestamp.now(
-                tz=config["TIMEZONE"]
-            ).floor("h").tz_localize(None)
-
-            clima = clima[clima["datetime"] >= ahora_local].copy()
+            # Desde T0 (en operación, la hora actual) en adelante.
+            clima = clima[clima["datetime"] >= obtener_t0(config)].copy()
             clima = clima.sort_values(["datetime", "sector_id"]).reset_index(drop=True)
 
             print("Datos climáticos cargados desde Open-Meteo Forecast API.")
@@ -130,6 +140,71 @@ def cargar_clima(sectores_df, config, usar_openmeteo=True):
             print("Detalle:", e)
 
     return generar_clima_simulado(sectores_df, config, seed=config["SEED"])
+
+
+def descargar_openmeteo_periodo(url, sector, inicio, fin, timezone, sufijo=""):
+    """Serie horaria de un sector entre dos fechas desde una API de archivo de Open-Meteo."""
+    params = {
+        "latitude": sector["lat"],
+        "longitude": sector["lon"],
+        "start_date": pd.Timestamp(inicio).strftime("%Y-%m-%d"),
+        "end_date": pd.Timestamp(fin).strftime("%Y-%m-%d"),
+        "hourly": ",".join(v + sufijo for v in VARIABLES_HORARIAS),
+        "timezone": timezone,
+    }
+    response = requests.get(url, params=params, timeout=60)
+    response.raise_for_status()
+    hourly = response.json()["hourly"]
+    if sufijo:
+        hourly = {k.replace(sufijo, ""): v for k, v in hourly.items()}
+    return _clima_df_desde_hourly(hourly, sector)
+
+
+def recortar_y_completar(df, t0, fin):
+    """Deja el período [t0, fin) e interpola huecos aislados por sector."""
+    df = df[(df["datetime"] >= t0) & (df["datetime"] < fin)].copy()
+    df = df.sort_values(["sector_id", "datetime"])
+    df[COLUMNAS_CLIMA] = df.groupby("sector_id")[COLUMNAS_CLIMA].transform(
+        lambda s: s.interpolate(limit_direction="both")
+    )
+    return df.sort_values(["datetime", "sector_id"]).reset_index(drop=True)
+
+
+def cargar_clima_punto_en_el_tiempo(sectores_df, config, usar_openmeteo=True):
+    """Devuelve (pronóstico que usa la política, clima observado que usa el simulador, fuente)."""
+    t0 = obtener_t0(config)
+    fin = t0 + pd.Timedelta(hours=config["K_SIM"] + config["HORIZON"])
+
+    if config["MODO"] != "backtest":
+        pron = cargar_clima(sectores_df, config, usar_openmeteo=usar_openmeteo)
+        if pron.attrs.get("sintetico"):
+            return pron, pron.copy(), "operación: serie sintética (sin pronóstico de Open-Meteo)"
+        return pron, pron.copy(), "operación: pronóstico actual de Open-Meteo (el simulador usa el mismo pronóstico)"
+
+    if usar_openmeteo:
+        try:
+            if config["FUENTE_PRONOSTICO_BACKTEST"] == "previous_day1":
+                url_pron, sufijo = URL_PREVIOUS_RUNS, "_previous_day1"
+            else:
+                url_pron, sufijo = URL_HISTORICAL_FORECAST, ""
+            pron = pd.concat(
+                [descargar_openmeteo_periodo(url_pron, s, t0, fin, config["TIMEZONE"], sufijo)
+                 for _, s in sectores_df.iterrows()],
+                ignore_index=True,
+            )
+            obs = pd.concat(
+                [descargar_openmeteo_periodo(URL_ERA5, s, t0, fin, config["TIMEZONE"])
+                 for _, s in sectores_df.iterrows()],
+                ignore_index=True,
+            )
+            fuente = f"backtest: pronóstico {config['FUENTE_PRONOSTICO_BACKTEST']}, observado ERA5"
+            return recortar_y_completar(pron, t0, fin), recortar_y_completar(obs, t0, fin), fuente
+        except Exception as e:
+            print("No fue posible descargar el clima histórico desde Open-Meteo.")
+            print("Detalle:", e)
+
+    sint = generar_clima_simulado(sectores_df, config, seed=config["SEED"])
+    return sint, sint.copy(), "backtest: serie sintética (sin datos históricos)"
 
 
 def normalizar_clip(x, xmin, xmax):
@@ -178,24 +253,29 @@ def calcular_riesgo_climatico(clima_df):
     return df
 
 
-def construir_clima_df(sectores_df, config, usar_openmeteo=True):
-    clima_df = cargar_clima(sectores_df, config, usar_openmeteo=usar_openmeteo)
+def _agregar_riesgo(clima, sectores_df):
+    clima = calcular_riesgo_climatico(clima)
+    return clima.merge(
+        sectores_df[["sector_id", "riesgo_hist", "vulnerabilidad", "nombre", "comuna"]],
+        on="sector_id",
+        how="left"
+    )
 
-    # Verificación de horizonte disponible.
+
+def construir_clima_df(sectores_df, config, usar_openmeteo=True):
+    """Devuelve (pronóstico, clima observado, fuente), ambos con riesgo climático por sector y hora."""
+    clima_df, clima_obs_df, fuente = cargar_clima_punto_en_el_tiempo(sectores_df, config, usar_openmeteo)
+
+    # Verificación de horizonte disponible, para el pronóstico y el observado.
     horas_necesarias = config["K_SIM"] + config["HORIZON"]
-    horas_disponibles = clima_df["datetime"].nunique()
+    horas_disponibles = min(clima_df["datetime"].nunique(), clima_obs_df["datetime"].nunique())
 
     if horas_disponibles < horas_necesarias:
         print("La serie climática disponible no cubre todo el horizonte requerido.")
         print("Horas disponibles:", horas_disponibles, "| horas necesarias:", horas_necesarias)
         print("Se usará una serie climática sintética reproducible.")
         clima_df = generar_clima_simulado(sectores_df, config, seed=config["SEED"] + 99)
+        clima_obs_df = clima_df.copy()
+        fuente = "serie sintética (horizonte insuficiente)"
 
-    clima_df = calcular_riesgo_climatico(clima_df)
-    clima_df = clima_df.merge(
-        sectores_df[["sector_id", "riesgo_hist", "vulnerabilidad", "nombre", "comuna"]],
-        on="sector_id",
-        how="left"
-    )
-
-    return clima_df
+    return _agregar_riesgo(clima_df, sectores_df), _agregar_riesgo(clima_obs_df, sectores_df), fuente
