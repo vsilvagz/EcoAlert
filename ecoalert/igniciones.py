@@ -8,7 +8,8 @@ import numpy as np
 import pandas as pd
 import shapely
 
-from ecoalert.config import CONFIG_MAPA
+from ecoalert.config import CONFIG, CONFIG_MAPA, GOES_DIR
+from ecoalert.goes import ajustar_inicio_con_goes, cargar_goes
 from ecoalert.red import distancia_km
 
 COLUMNAS_IGNICIONES = ["ignicion_id", "inicio", "deteccion", "lat", "lon", "superficie_ha", "causa"]
@@ -21,11 +22,30 @@ def inicio_temporada(ts):
     return pd.Timestamp(year=anio, month=7, day=1)
 
 
-def cargar_igniciones(path):
+def cargar_igniciones(path, config=None):
     """
     Lee el registro de igniciones (CSV con columnas id, inicio, lat, lon y, opcionales,
     deteccion, superficie_ha y causa). Devuelve None si el archivo no existe.
+
+    Si config["USAR_GOES"] es True y hay CSV en data/goes/, adelanta el inicio de cada
+    ignición a la primera detección GOES del mismo foco (ver ecoalert/goes.py).
+    Sin USAR_GOES se excluyen también los focos detectados solo por GOES, de modo que el
+    registro queda como FIRMS sin fuentes fijas.
     """
+    df = _leer_igniciones(path)
+    config = config or CONFIG
+    if df is None:
+        return df
+    if not config.get("USAR_GOES", False):
+        if "fuente" in df:
+            df = df[~df["fuente"].astype(str).str.startswith("GOES")].reset_index(drop=True)
+        return df
+    goes = cargar_goes(GOES_DIR, config["TIMEZONE"], config.get("GOES_DIAS_FUENTE_FIJA"))
+    df = ajustar_inicio_con_goes(df, goes, config)
+    return df.sort_values("inicio").reset_index(drop=True)
+
+
+def _leer_igniciones(path):
     path = Path(path)
     if not path.exists():
         return None
@@ -118,13 +138,23 @@ def preparar_igniciones(t0, n_horas, config, igniciones_hist, capa_riesgo, clima
 
     ign = ign.reset_index(drop=True)
     ign["inicio"] = pd.to_datetime(ign["inicio"])
-    radio_km = config["RADIO_DETECCION_M"] / 1000.0
-    ign["sectores_alcanzables"] = [
-        sectores_df["sector_id"].values[
-            distancia_km(sectores_df["lat"].values, sectores_df["lon"].values, r.lat, r.lon) <= radio_km
-        ].tolist()
-        for r in ign.itertuples()
-    ]
+    if {"x_min", "x_max", "y_min", "y_max"} <= set(sectores_df.columns):
+        # Grilla: una ignición se detecta al visitar la celda que la contiene.
+        pts = gpd.GeoSeries(gpd.points_from_xy(ign["lon"], ign["lat"]), crs=4326).to_crs(CONFIG_MAPA["CRS_METRICO"])
+        x0, x1 = sectores_df["x_min"].values, sectores_df["x_max"].values
+        y0, y1 = sectores_df["y_min"].values, sectores_df["y_max"].values
+        ign["sectores_alcanzables"] = [
+            sectores_df["sector_id"].values[(x0 <= x) & (x < x1) & (y0 <= y) & (y < y1)].tolist()
+            for x, y in zip(pts.x.values, pts.y.values)
+        ]
+    else:
+        radio_km = config["RADIO_DETECCION_M"] / 1000.0
+        ign["sectores_alcanzables"] = [
+            sectores_df["sector_id"].values[
+                distancia_km(sectores_df["lat"].values, sectores_df["lon"].values, r.lat, r.lon) <= radio_km
+            ].tolist()
+            for r in ign.itertuples()
+        ]
     ign["alcanzable"] = [len(x) > 0 for x in ign["sectores_alcanzables"]]
     # Igniciones cuya ventana de detección termina antes del fin de la simulación
     ign["ventana_completa"] = ign["inicio"] + pd.Timedelta(hours=config["VENTANA_DETECCION_H"]) <= fin
