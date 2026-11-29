@@ -9,5 +9,8 @@ __pycache__/
 # Resultados generados por la app (CSV y última simulación)
 resultados/
 
+# Escenario congelado: se regenera a partir de los datos de entrada
+data/escenario/
+
 # Secretos locales de Streamlit
 .streamlit/secrets.toml

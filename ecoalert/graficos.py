@@ -1,6 +1,7 @@
 # Figuras Plotly: mapa operativo, panel técnico-operativo y gráficos de métricas.
 
 import numpy as np
+import pandas as pd
 import geopandas as gpd
 import folium
 import plotly.graph_objects as go
@@ -11,8 +12,8 @@ def visualizar_metricas_operativas(metricas_df):
     fig = make_subplots(
         rows=2, cols=2,
         subplot_titles=(
-            "Cobertura de sectores prioritarios",
-            "Sectores críticos y sobre SLA",
+            "Cobertura de celdas prioritarias",
+            "Celdas críticas y sobre SLA",
             "Batería promedio y mínima",
             "Actividad de la flota"
         ),
@@ -109,7 +110,7 @@ def visualizar_metricas_operativas(metricas_df):
         margin=dict(l=60, r=35, t=85, b=155)
     )
     fig.update_yaxes(title_text="Fracción", range=[0, 1.05], row=1, col=1)
-    fig.update_yaxes(title_text="Sectores", row=1, col=2)
+    fig.update_yaxes(title_text="Celdas", row=1, col=2)
     fig.update_yaxes(title_text="Batería (%)", range=[0, 105], row=2, col=1)
     fig.update_yaxes(title_text="Cantidad", row=2, col=2)
     return fig
@@ -245,7 +246,66 @@ def add_arrowhead_mapbox(
     return fig
 
 
-def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_flechas_rutas=True):
+def _hora(ts):
+    return "—" if pd.isna(ts) else pd.Timestamp(ts).strftime("%d-%m %H:%M")
+
+
+def agregar_igniciones_mapa(fig, igniciones_df, hora_ciclo, ventana_deteccion_h=6, duracion_ciclo_min=60):
+    """
+    Dibuja las igniciones en curso al cierre del ciclo (inicio ya ocurrido y ventana de
+    detección abierta): rojas si EcoAlert aún no las detecta, verdes si ya las detectó.
+    El hover muestra la hora de inicio usada, la primera detección de FIRMS y, si GOES la
+    adelantó, cuánto.
+    """
+    ev = igniciones_df.copy()
+    ev["inicio"] = pd.to_datetime(ev["inicio"])
+    t = pd.Timestamp(hora_ciclo) + pd.Timedelta(minutes=duracion_ciclo_min)
+    en_curso = ev[(ev["inicio"] <= t) & (t <= ev["inicio"] + pd.Timedelta(hours=ventana_deteccion_h))]
+    if en_curso.empty:
+        return
+
+    det = pd.to_datetime(en_curso.get("hora_deteccion_ecoalert", pd.Series(pd.NaT, index=en_curso.index)))
+    detectada = det.notna() & (det <= t)
+    for estado, mascara, color in [
+        ("Ignición sin detectar", ~detectada, "#D62828"),
+        ("Ignición detectada por EcoAlert", detectada, "#2A9D8F"),
+    ]:
+        sub = en_curso[mascara]
+        if sub.empty:
+            continue
+        hover = []
+        for _, r in sub.iterrows():
+            texto = (
+                f"<b>{r['ignicion_id']}</b><br>"
+                f"Inicio usado: {_hora(r['inicio'])} ({r.get('fuente_inicio', 'registro')})<br>"
+            )
+            if pd.notna(r.get("inicio_firms", pd.NaT)):
+                texto += f"Primera detección FIRMS: {_hora(r['inicio_firms'])}<br>"
+            if str(r.get("fuente_inicio", "")) == "GOES":
+                texto += f"GOES la vio {r['adelanto_goes_min']:.0f} min antes que FIRMS<br>"
+            if pd.notna(r.get("hora_deteccion_ecoalert", pd.NaT)):
+                texto += (
+                    f"Detección EcoAlert: {_hora(r['hora_deteccion_ecoalert'])} "
+                    f"({r['dron']}, {r['latencia_min']:.0f} min desde el inicio)"
+                )
+            else:
+                texto += "EcoAlert: sin detección aún"
+            hover.append(texto)
+        fig.add_trace(go.Scattermap(
+            lat=sub["lat"],
+            lon=sub["lon"],
+            mode="markers+text",
+            text=sub["ignicion_id"].str[-4:],
+            textposition="middle right",
+            marker=dict(size=22, color=color, opacity=0.85),
+            hovertext=hover,
+            hoverinfo="text",
+            name=estado,
+        ))
+
+
+def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_flechas_rutas=True,
+                          igniciones_df=None, ventana_deteccion_h=6, duracion_ciclo_min=60):
     """
     Visualiza el mapa operativo limpio para un ciclo k.
 
@@ -261,6 +321,8 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
     - mostrar_traces_drones=True: muestra rutas/acciones de drones.
     - mostrar_traces_drones=False: oculta todos los traces de drones para inspeccionar sectores/hubs sin superposición.
     - mostrar_flechas_rutas=True: agrega una punta de flecha en el tramo hub/posición inicial → sector para indicar dirección de salida.
+    - igniciones_df: igniciones evaluadas; se dibujan las que están en curso al cierre del ciclo k
+      (en rojo si EcoAlert aún no las detecta, en verde si ya las detectó).
     """
     snap = snapshots[k]
     data = snap["data"]
@@ -298,7 +360,7 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
             f"Comuna: {s['comuna']}<br>"
             f"Estado: {estado_operativo}<br>"
             f"Prioridad operacional: {prioridad_g:.2f}<br>"
-            f"Riesgo histórico CONAF: {s['riesgo_hist']:.2f}<br>"
+            f"Riesgo histórico: {s['riesgo_hist']:.2f}<br>"
             f"Riesgo climático: {clima_g['riesgo_climatico']:.2f}<br>"
             f"Tiempo sin monitoreo: {data['age0'][g]:.0f} min<br>"
             f"Drones factibles: {drones_factibles_txt}<br>"
@@ -309,14 +371,16 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
             f"Presión: {clima_g.get('presion', np.nan):.0f} hPa"
         )
 
+    es_grilla = "x_min" in sectores_df.columns
     fig.add_trace(go.Scattermap(
         lat=sectores_df["lat"],
         lon=sectores_df["lon"],
-        mode="markers+text",
+        mode="markers" if es_grilla else "markers+text",
         text=sectores_df["sector_id"],
         textposition="top center",
         marker=dict(
-            size=17,
+            size=24 if es_grilla else 17,
+            opacity=0.75 if es_grilla else 1.0,
             color=prioridades,
             colorscale="YlOrRd",
             cmin=0,
@@ -326,7 +390,7 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
         ),
         hovertext=hover_text,
         hoverinfo="text",
-        name="Sectores"
+        name="Celdas" if es_grilla else "Sectores"
     ))
 
     # --------------------------------------------------------
@@ -369,18 +433,32 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
                 g = a["sector"]
                 r = a.get("retorno", h)
 
-                lat_path = [coords[h]["lat"], coords[g]["lat"], coords[r]["lat"]]
-                lon_path = [coords[h]["lon"], coords[g]["lon"], coords[r]["lon"]]
+                celdas = a.get("celdas") or [g]
+                lat_path = [coords[h]["lat"]] + [coords[c]["lat"] for c in celdas] + [coords[r]["lat"]]
+                lon_path = [coords[h]["lon"]] + [coords[c]["lon"] for c in celdas] + [coords[r]["lon"]]
 
-                hover = (
-                    f"<b>{d}</b><br>"
-                    f"Acción: monitoreo<br>"
-                    f"Salida: {h}<br>"
-                    f"Sector: {g}<br>"
-                    f"Retorno: {r}<br>"
-                    f"Prioridad sector: {data['w'][(g, 0)]:.2f}<br>"
-                    f"Batería post: {snap['estado_post']['bateria'][d]:.1f}%"
-                )
+                if a.get("celdas"):
+                    hover = (
+                        f"<b>{d}</b><br>"
+                        f"Acción: monitoreo en ruta<br>"
+                        f"Salida y retorno: {h}<br>"
+                        f"Celdas: {', '.join(celdas)}<br>"
+                        f"Distancia: {a['dist_km']:.1f} km<br>"
+                        f"Prioridad media: {np.mean([data['w'][(c, 0)] for c in celdas]):.2f}<br>"
+                        f"Batería post: {snap['estado_post']['bateria'][d]:.1f}%"
+                    )
+                    nombre_traza = f"{d}: {h} → {len(celdas)} celdas → {r}"
+                else:
+                    hover = (
+                        f"<b>{d}</b><br>"
+                        f"Acción: monitoreo<br>"
+                        f"Salida: {h}<br>"
+                        f"Sector: {g}<br>"
+                        f"Retorno: {r}<br>"
+                        f"Prioridad sector: {data['w'][(g, 0)]:.2f}<br>"
+                        f"Batería post: {snap['estado_post']['bateria'][d]:.1f}%"
+                    )
+                    nombre_traza = f"{d}: {h}->{g}->{r}"
 
                 fig.add_trace(go.Scattermap(
                     lat=lat_path,
@@ -388,7 +466,7 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
                     mode="lines+markers",
                     line=dict(width=4, color=color),
                     marker=dict(size=9, color=color),
-                    name=f"{d}: {h}->{g}->{r}",
+                    name=nombre_traza,
                     hovertext=hover,
                     hoverinfo="text"
                 ))
@@ -450,7 +528,13 @@ def visualizar_ciclo_mapa(snapshots, k=0, mostrar_traces_drones=True, mostrar_fl
                 ))
 
     # --------------------------------------------------------
-    # 4) Layout
+    # 4) Igniciones en curso al cierre del ciclo, opcionales
+    # --------------------------------------------------------
+    if igniciones_df is not None and len(igniciones_df):
+        agregar_igniciones_mapa(fig, igniciones_df, snap["datetime"], ventana_deteccion_h, duracion_ciclo_min)
+
+    # --------------------------------------------------------
+    # 5) Layout
     # --------------------------------------------------------
     fig.update_layout(
         title=f"EcoAlert — Plataforma operativa | k={k} | {snap['datetime']}",
@@ -498,9 +582,9 @@ def visualizar_panel_operativo(snapshots, k=0):
         rows=2,
         cols=2,
         subplot_titles=(
-            "Prioridad operacional por sector",
+            "Prioridad operacional por celda",
             "Tiempo sin monitoreo vs SLA",
-            "Riesgo histórico CONAF vs riesgo climático",
+            "Riesgo histórico vs riesgo climático",
             "Componentes dinámicos de prioridad"
         )
     )
@@ -576,16 +660,137 @@ def visualizar_panel_operativo(snapshots, k=0):
 def mapa_riesgo(capa_riesgo, sectores_df):
     m = capa_riesgo.to_crs(4326).explore(
         "Peligrosidad", categorical=True, categories=["Baja", "Media", "Alta"],
-        cmap=["green", "yellow", "red"], legend=True, name="Amenaza (CONAF/SENAPRED)",
+        cmap=["green", "yellow", "red"], legend=True, name="Amenaza (SENAPRED, datos CONAF)",
         style_kwds={"fillOpacity": 0.35, "weight": 0.3},
     )
     gpd.GeoDataFrame(
         sectores_df, geometry=gpd.points_from_xy(sectores_df["lon"], sectores_df["lat"]), crs=4326,
     ).explore(
-        m=m, color="black", marker_kwds={"radius": 7}, name="Sectores desde mapa (M)",
+        m=m, color="black", marker_kwds={"radius": 7}, name="Centro de cada celda",
         tooltip=["sector_id", "nombre", "riesgo_mapa", "riesgo_hist"],
     )
 
     folium.LayerControl().add_to(m)
 
     return m
+
+
+# --------------------------------------------------------------------------------------------
+# Backtest por temporada
+# --------------------------------------------------------------------------------------------
+
+# Un color fijo por política (paleta categórica validada para daltonismo en sus tres primeros
+# colores), para que cada política conserve su color en todos los gráficos y filtros.
+COLORES_POLITICA = {"ecoalert": "#257de0", "greedy": "#f47230", "rotacion": "#00b894"}
+NOMBRES_POLITICA = {"ecoalert": "EcoAlert (MILP)", "greedy": "Greedy", "rotacion": "Rotación"}
+ORDEN_POLITICA = ["ecoalert", "greedy", "rotacion"]
+
+
+def _politicas_presentes(df):
+    return [p for p in ORDEN_POLITICA if p in set(df["politica"])]
+
+
+def _estilo_backtest(fig, titulo_y, alto=420):
+    fig.update_layout(
+        template="plotly_white", height=alto, hovermode="closest",
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0, title=None),
+        margin=dict(l=60, r=20, t=85, b=50),
+        font=dict(family="Arial, Helvetica, sans-serif"),
+    )
+    fig.update_yaxes(title=titulo_y, gridcolor="#ececec", zeroline=False)
+    fig.update_xaxes(showgrid=False)
+    return fig
+
+
+def grafico_deteccion_backtest(resumen):
+    """Detección por temporada y política, con el intervalo de confianza de Wilson."""
+    fig = go.Figure()
+    for p in _politicas_presentes(resumen):
+        d = resumen[resumen["politica"] == p].sort_values("temporada")
+        fig.add_trace(go.Bar(
+            x=d["temporada"], y=d["deteccion_%"], name=NOMBRES_POLITICA[p],
+            marker=dict(color=COLORES_POLITICA[p], line=dict(color="white", width=2), cornerradius=4),
+            error_y=dict(type="data", symmetric=False, color="#666666", thickness=1.2, width=4,
+                         array=d["deteccion_IC95_sup_%"] - d["deteccion_%"],
+                         arrayminus=d["deteccion_%"] - d["deteccion_IC95_inf_%"]),
+            customdata=np.column_stack([d["detectadas"], d["igniciones_en_celdas"],
+                                        d["deteccion_IC95_inf_%"], d["deteccion_IC95_sup_%"]]),
+            hovertemplate=("<b>%{fullData.name}</b> · %{x}<br>Detección: %{y:.0f} %"
+                           " (%{customdata[0]} de %{customdata[1]})<br>"
+                           "IC 95 %: %{customdata[2]:.0f}–%{customdata[3]:.0f} %<extra></extra>"),
+        ))
+    fig.update_layout(barmode="group", bargap=0.25, bargroupgap=0.08,
+                      title="Igniciones detectadas dentro de la ventana de detección")
+    fig.update_yaxes(range=[0, 100], ticksuffix=" %")
+    return _estilo_backtest(fig, "Detección")
+
+
+def grafico_latencia_backtest(resumen):
+    """Minutos promedio hasta la primera visita a la celda de cada ignición (menor es mejor)."""
+    fig = go.Figure()
+    for p in _politicas_presentes(resumen):
+        d = resumen[resumen["politica"] == p].sort_values("temporada")
+        fig.add_trace(go.Bar(
+            x=d["temporada"], y=d["latencia_visita_acotada_min"], name=NOMBRES_POLITICA[p],
+            marker=dict(color=COLORES_POLITICA[p], line=dict(color="white", width=2), cornerradius=4),
+            hovertemplate="<b>%{fullData.name}</b> · %{x}<br>%{y:.0f} min hasta la primera visita<extra></extra>",
+        ))
+    fig.update_layout(barmode="group", bargap=0.25, bargroupgap=0.08,
+                      title="Tiempo hasta la primera visita a la celda de la ignición (no visitadas = 6 h)")
+    return _estilo_backtest(fig, "Minutos (promedio)")
+
+
+def grafico_deteccion_por_flota(resumen):
+    """Detección según el número de drones, una línea por política."""
+    fig = go.Figure()
+    for p in _politicas_presentes(resumen):
+        d = (resumen[resumen["politica"] == p]
+             .groupby("drones", as_index=False)[["detectadas", "igniciones_en_celdas"]].sum())
+        d["pct"] = 100 * d["detectadas"] / d["igniciones_en_celdas"]
+        fig.add_trace(go.Scatter(
+            x=d["drones"], y=d["pct"], name=NOMBRES_POLITICA[p], mode="lines+markers",
+            line=dict(color=COLORES_POLITICA[p], width=2),
+            marker=dict(size=9, color=COLORES_POLITICA[p], line=dict(color="white", width=2)),
+            customdata=np.column_stack([d["detectadas"], d["igniciones_en_celdas"]]),
+            hovertemplate=("<b>%{fullData.name}</b> · %{x} drones<br>Detección: %{y:.0f} %"
+                           " (%{customdata[0]} de %{customdata[1]})<extra></extra>"),
+        ))
+    fig.update_layout(title="Detección según el tamaño de la flota (temporadas seleccionadas)")
+    fig.update_xaxes(title="Drones", tickmode="array", tickvals=sorted(resumen["drones"].unique()))
+    fig.update_yaxes(range=[0, 100], ticksuffix=" %")
+    return _estilo_backtest(fig, "Detección")
+
+
+def grafico_ajuste_pesos(ranking):
+    """
+    Combinaciones de pesos en un triángulo (los tres pesos suman 1), con el color según el tiempo
+    hasta la primera visita: más oscuro = más minutos (peor). El rombo marca los pesos actuales.
+    """
+    fig = go.Figure()
+    for actual, simbolo, tam in [(False, "circle", 14), (True, "diamond", 20)]:
+        d = ranking[ranking["actual"] == actual]
+        if d.empty:
+            continue
+        fig.add_trace(go.Scatterternary(
+            a=d["peso_riesgo_hist"], b=d["peso_riesgo_clima"], c=d["peso_age"],
+            mode="markers", name="Pesos actuales" if actual else "Combinación evaluada",
+            marker=dict(symbol=simbolo, size=tam, color=d["latencia_visita_acotada_min"],
+                        colorscale=[[0, "#c6dbef"], [1, "#08306b"]], cmin=ranking["latencia_visita_acotada_min"].min(),
+                        cmax=ranking["latencia_visita_acotada_min"].max(),
+                        line=dict(color="#191919" if actual else "white", width=2),
+                        colorbar=dict(title="min", thickness=12) if not actual else None,
+                        showscale=not actual),
+            customdata=np.column_stack([d["latencia_visita_acotada_min"], d["deteccion_%"]]),
+            hovertemplate=("Histórico %{a:.2f} · Clima %{b:.2f} · Tiempo sin monitoreo %{c:.2f}<br>"
+                           "%{customdata[0]:.0f} min hasta la primera visita<br>"
+                           "Detección %{customdata[1]:.0f} %<extra></extra>"),
+        ))
+    fig.update_layout(
+        template="plotly_white", height=480, showlegend=False,
+        title=dict(text="Ajuste de pesos: tiempo hasta la primera visita"
+                        "<br><sup>Más oscuro = más minutos (peor) · ◆ pesos actuales</sup>"),
+        ternary=dict(sum=1, aaxis=dict(title="Riesgo histórico"), baxis=dict(title="Riesgo climático"),
+                     caxis=dict(title="Tiempo sin monitoreo")),
+        margin=dict(l=50, r=50, t=100, b=50), font=dict(family="Arial, Helvetica, sans-serif"),
+    )
+    return fig
