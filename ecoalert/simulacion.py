@@ -10,7 +10,7 @@ from ecoalert.riesgo import cargar_riesgo_conaf, construir_sectores
 from ecoalert.flota import definir_estaciones_carga, definir_flota
 from ecoalert.red import construir_nodos, construir_distancias, construir_dist_lookup, crear_estado_inicial
 from ecoalert.prioridad import construir_data_k
-from ecoalert.solver import resolver_ecoa_alert
+from ecoalert.politicas import decidir
 from ecoalert.igniciones import preparar_igniciones, detectar_igniciones, evaluar_igniciones
 
 # Mismos factores de consumo que construir_data_k.
@@ -24,7 +24,7 @@ def construir_escenario(config=CONFIG):
 
     sectores_df, hubs_df = definir_estaciones_carga(sectores["sectores_df"], config=config)
     assert len(hubs_df) == config["N_HUBS"], "Se deben usar 4 estaciones de carga."
-    drones_df = definir_flota(hubs_df)
+    drones_df = definir_flota(hubs_df, config=config)
 
     ESCENARIO_DIR.mkdir(parents=True, exist_ok=True)
     hubs_df.to_csv(ESCENARIO_DIR / "estaciones.csv", index=False)
@@ -72,43 +72,58 @@ def transicion_simulador(data, estado, result, clima_obs_t, config):
         ejecutada = tipo
 
         if tipo == "monitoreo":
-            g = acciones_por_dron[d]["sector"]
-            viento = max(float(obs.loc[g, "viento"]), viento_hub)
-            precip = max(float(obs.loc[g, "precipitacion"]), precip_hub)
-            dist_ida = data["sortie_dist"][(d, g, 0)] / 2.0
+            accion = acciones_por_dron[d]
+            if "celdas" in accion:
+                # Ruta de varias celdas (representación "grilla").
+                celdas = accion["celdas"]
+                dist_total = accion["dist_km"]
+                llegada_km = accion["llegada_km"]
+                consumo_plan = accion["energia"]
+            else:
+                g = accion["sector"]
+                celdas = [g]
+                dist_total = data["sortie_dist"][(d, g, 0)]
+                llegada_km = [dist_total / 2.0]
+                consumo_plan = data["energy"][(d, g, 0)]
+            viento = max([float(obs.loc[c, "viento"]) for c in celdas] + [viento_hub])
+            precip = max([float(obs.loc[c, "precipitacion"]) for c in celdas] + [precip_hub])
             cancelada = viento > config["MAX_WIND_KMH"] or precip > config["MAX_PRECIP_MM"]
             consumo = 0.0
             if cancelada:
                 ejecutada = "cancelada_clima"
             else:
                 consumo = (
-                    float(drones_idx.loc[d, "consumo_base_por_km"]) * 2.0 * dist_ida
+                    float(drones_idx.loc[d, "consumo_base_por_km"]) * dist_total
                     * (1.0 + COEF_VIENTO_CONSUMO * viento) * FACTOR_RESERVA_CONSUMO
                 )
                 bateria -= consumo
-                visitados.add(g)
+                visitados.update(celdas)
             # Si el consumo real agota la batería, la salida se registra como falla y la batería queda en 0.
             sin_bateria = bateria < 0
             bateria = max(bateria, 0.0)
-            salidas.append({
-                "k": data["k"],
-                "datetime": data["datetime"],
-                "dron": d,
-                "hub": h,
-                "sector": g,
-                "hora_llegada": data["datetime"] + pd.Timedelta(
-                    hours=dist_ida / float(drones_idx.loc[d, "velocidad_kmh"])
-                ),
-                "cancelada_clima": cancelada,
-                "viento_pronosticado": max(data["clima_node"][(g, 0)]["viento"],
-                                           data["clima_node"][(h, 0)]["viento"]),
-                "viento_observado": viento,
-                "consumo_plan_pct": data["energy"][(d, g, 0)],
-                "consumo_real_pct": consumo,
-                "bateria_post_%": bateria,
-                "bajo_minimo": bateria < data["Bmin"][d],
-                "sin_bateria": sin_bateria,
-            })
+            viento_pron = max([data["clima_node"][(c, 0)]["viento"] for c in celdas]
+                              + [data["clima_node"][(h, 0)]["viento"]])
+            velocidad = float(drones_idx.loc[d, "velocidad_kmh"])
+            # Una fila por celda visitada, con la hora de paso por esa celda.
+            for i, (c, km) in enumerate(zip(celdas, llegada_km)):
+                salidas.append({
+                    "k": data["k"],
+                    "datetime": data["datetime"],
+                    "salida_id": f"{data['k']}-{d}",
+                    "dron": d,
+                    "hub": h,
+                    "sector": c,
+                    "orden_en_ruta": i + 1,
+                    "hora_llegada": data["datetime"] + pd.Timedelta(hours=km / velocidad),
+                    "cancelada_clima": cancelada,
+                    "viento_pronosticado": viento_pron,
+                    "viento_observado": viento,
+                    "consumo_plan_pct": consumo_plan,
+                    "consumo_real_pct": consumo,
+                    "bateria_post_%": bateria,
+                    "bajo_minimo": bateria < data["Bmin"][d],
+                    "sin_bateria": sin_bateria,
+                })
         elif tipo == "carga":
             bateria = min(data["Bmax"][d], bateria + data["rho"][(d, 0)])
 
@@ -132,6 +147,24 @@ def transicion_simulador(data, estado, result, clima_obs_t, config):
     return nuevo, salidas
 
 
+def ejecutar_ciclo(k, estado, escenario, clima_df, clima_obs_t, igniciones, detectadas, config):
+    """
+    Un ciclo del horizonte rodante: decide con el pronóstico según config["POLITICA"], aplica la
+    decisión con el clima observado y registra las detecciones en `detectadas`.
+    Devuelve (data_k, resultado, estado nuevo, salidas, eventos).
+    """
+    data_k = construir_data_k(
+        k, estado, escenario["sectores_df"], escenario["hubs_df"], escenario["drones_df"],
+        escenario["nodes_df"], escenario["dist_df"], clima_df, config, dist_lookup=escenario["dist_lookup"],
+    )
+    data_k, result = decidir(data_k, estado, config.get("POLITICA", "ecoalert"), config)
+    if clima_obs_t is None:
+        raise ValueError(f"No hay clima observado para {data_k['datetime']}.")
+    estado_nuevo, salidas_k = transicion_simulador(data_k, estado, result, clima_obs_t, config)
+    eventos = detectar_igniciones(salidas_k, igniciones, detectadas, config)
+    return data_k, result, estado_nuevo, salidas_k, eventos
+
+
 def simular_horizonte_rodante(config, escenario, clima_df, clima_obs_df, progreso=None):
     """
     Ejecuta K_SIM ciclos horarios. Devuelve snapshots por ciclo, la evaluación de igniciones,
@@ -150,20 +183,12 @@ def simular_horizonte_rodante(config, escenario, clima_df, clima_obs_df, progres
     clima_obs_por_hora = {pd.Timestamp(dt): df for dt, df in clima_obs_df.groupby("datetime")}
 
     for k in range(config["K_SIM"]):
-        data_k = construir_data_k(
-            k, estado, sectores_df, escenario["hubs_df"], drones_df, escenario["nodes_df"],
-            escenario["dist_df"], clima_df, config, dist_lookup=escenario["dist_lookup"],
-        )
-        result = resolver_ecoa_alert(data_k, verbose=False)
-
-        clima_obs_t = clima_obs_por_hora.get(data_k["datetime"])
-        if clima_obs_t is None:
-            raise ValueError(f"No hay clima observado para {data_k['datetime']}.")
-
         estado_pre = copy.deepcopy(estado)
-        estado, salidas_k = transicion_simulador(data_k, estado, result, clima_obs_t, config)
+        clima_obs_t = clima_obs_por_hora.get(t0 + pd.Timedelta(hours=k))
+        data_k, result, estado, salidas_k, eventos = ejecutar_ciclo(
+            k, estado, escenario, clima_df, clima_obs_t, igniciones, detectadas, config,
+        )
         estado_post = copy.deepcopy(estado)
-        eventos = detectar_igniciones(salidas_k, igniciones, detectadas, config)
         salidas_todas.extend(salidas_k)
 
         snapshots.append({

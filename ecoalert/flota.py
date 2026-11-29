@@ -6,7 +6,7 @@ import pandas as pd
 from ecoalert.config import CONFIG
 from ecoalert.red import distancia_km
 
-# Coordenadas fijas de las estaciones de carga. Su localización óptima sigue pendiente.
+# Coordenadas fijas de las estaciones de carga, ubicadas manualmente (sin optimizar su localización).
 ESTACIONES_FIJAS = [
     {"hub_id": "H1", "nombre": "Estación interior norte",
      "zona_operacional": "Quillota, La Cruz, La Calera y Nogales",
@@ -44,35 +44,49 @@ def definir_estaciones_carga(sectores_df, estaciones=ESTACIONES_FIJAS, config=CO
     return sectores_out, hubs_df
 
 
-def definir_flota(hubs_df):
-    """Flota simulada de 6 drones de tres tipos, distribuidos en las cuatro estaciones."""
-    drones_df = pd.DataFrame([
-        # H1: interior norte (Quillota-La Cruz)
-        {"drone_id": "D1", "tipo": "Estándar", "velocidad_kmh": 45, "autonomia_min": 50,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 90,
-         "consumo_base_por_km": 1.05, "hub_base": "H1"},
-        # H2: Valparaíso-Viña del Mar
-        {"drone_id": "D2", "tipo": "Estándar", "velocidad_kmh": 45, "autonomia_min": 50,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 86,
-         "consumo_base_por_km": 1.05, "hub_base": "H2"},
-        {"drone_id": "D3", "tipo": "Mayor autonomía", "velocidad_kmh": 54, "autonomia_min": 65,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 78,
-         "consumo_base_por_km": 0.88, "hub_base": "H2"},
-        # H3: Quilpué-Villa Alemana
-        {"drone_id": "D4", "tipo": "Mayor autonomía", "velocidad_kmh": 54, "autonomia_min": 65,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 84,
-         "consumo_base_por_km": 0.88, "hub_base": "H3"},
-        # H4: costa norte (Concón-Quintero)
-        {"drone_id": "D5", "tipo": "Rápido", "velocidad_kmh": 62, "autonomia_min": 55,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 88,
-         "consumo_base_por_km": 1.18, "hub_base": "H4"},
-        {"drone_id": "D6", "tipo": "Rápido", "velocidad_kmh": 62, "autonomia_min": 55,
-         "bateria_max": 100, "bateria_min": 12, "bateria_inicial": 76,
-         "consumo_base_por_km": 1.18, "hub_base": "H4"},
-    ])
+# Tipos de dron de la flota base, en el orden en que se asignan a las estaciones. Con N_DRONES = 6
+# se obtiene la flota base; con más drones, el dron i repite el tipo y la estación del dron
+# i mod 6, de modo que la flota crece en el mismo orden en todas las estaciones.
+FLOTA_BASE = [
+    # H1: interior norte (Quillota-La Cruz)
+    {"tipo": "Estándar", "velocidad_kmh": 45, "autonomia_min": 50, "bateria_inicial": 90,
+     "consumo_base_por_km": 1.05, "hub_base": "H1"},
+    # H2: Valparaíso-Viña del Mar
+    {"tipo": "Estándar", "velocidad_kmh": 45, "autonomia_min": 50, "bateria_inicial": 86,
+     "consumo_base_por_km": 1.05, "hub_base": "H2"},
+    {"tipo": "Mayor autonomía", "velocidad_kmh": 54, "autonomia_min": 65, "bateria_inicial": 78,
+     "consumo_base_por_km": 0.88, "hub_base": "H2"},
+    # H3: Quilpué-Villa Alemana
+    {"tipo": "Mayor autonomía", "velocidad_kmh": 54, "autonomia_min": 65, "bateria_inicial": 84,
+     "consumo_base_por_km": 0.88, "hub_base": "H3"},
+    # H4: costa norte (Concón-Quintero)
+    {"tipo": "Rápido", "velocidad_kmh": 62, "autonomia_min": 55, "bateria_inicial": 88,
+     "consumo_base_por_km": 1.18, "hub_base": "H4"},
+    {"tipo": "Rápido", "velocidad_kmh": 62, "autonomia_min": 55, "bateria_inicial": 76,
+     "consumo_base_por_km": 1.18, "hub_base": "H4"},
+]
 
-    assert len(drones_df) == 6, "La flota simulada debe tener 6 drones."
+
+def definir_flota(hubs_df, n_drones=None, config=CONFIG):
+    """
+    Flota de n_drones (por defecto, CONFIG["N_DRONES"]) de tres tipos, repartidos en las cuatro
+    estaciones según FLOTA_BASE. Ajusta en hubs_df la capacidad de carga de cada estación para
+    que todos sus drones puedan cargar a la vez (como mínimo, 2 puestos).
+    """
+    n = int(n_drones if n_drones is not None else config["N_DRONES"])
+    if n < len(hubs_df):
+        raise ValueError(f"Se necesitan al menos {len(hubs_df)} drones, uno por estación.")
+    drones_df = pd.DataFrame([
+        {"drone_id": f"D{i + 1}", **FLOTA_BASE[i % len(FLOTA_BASE)], "bateria_max": 100, "bateria_min": 12}
+        for i in range(n)
+    ])
+    columnas = ["drone_id", "tipo", "velocidad_kmh", "autonomia_min", "bateria_max", "bateria_min",
+                "bateria_inicial", "consumo_base_por_km", "hub_base"]
+    drones_df = drones_df[columnas]
+
     assert set(drones_df["hub_base"]) <= set(hubs_df["hub_id"]), "Hay drones asignados a estaciones no definidas."
     assert set(hubs_df["hub_id"]) <= set(drones_df["hub_base"]), "Toda estación debe tener al menos un dron asignado."
 
+    por_estacion = drones_df["hub_base"].value_counts()
+    hubs_df["capacidad"] = [max(2, int(por_estacion.get(h, 0))) for h in hubs_df["hub_id"]]
     return drones_df
