@@ -24,6 +24,7 @@ def construir_tablas_resultados(snapshots):
                 "accion_ejecutada": estado_post["accion_previa"][a["dron"]],
                 "desde": a["desde"],
                 "sector": a["sector"],
+                "celdas_ruta": ", ".join(a["celdas"]) if a.get("celdas") else None,
                 "retorno": a["retorno"],
                 "carga_en": a["carga_en"],
                 "bateria_plan_%": snap.get("bateria_plan", {}).get(a["dron"], np.nan),
@@ -108,8 +109,8 @@ def calcular_metricas(snapshots):
         for a in acciones:
             if a["tipo"] == "monitoreo":
                 d, g = a["dron"], a["sector"]
-                distancia_total += data["sortie_dist"][(d, g, 0)]
-                consumo_total += data["energy"][(d, g, 0)]
+                distancia_total += a["dist_km"] if "dist_km" in a else data["sortie_dist"][(d, g, 0)]
+                consumo_total += a["energia"] if "energia" in a else data["energy"][(d, g, 0)]
 
         bat_vals = [estado_post["bateria"][d] for d in D]
         age_vals = [estado_post["age"][g] for g in G]
@@ -150,9 +151,10 @@ def calcular_metricas(snapshots):
         total_ref = sum(riesgo_ref.values())
         rows[-1].update({
             "cobertura_riesgo_ref": sum(riesgo_ref[g] for g in monitoreados) / total_ref if total_ref > 0 else np.nan,
-            "vuelos_cancelados_clima": sum(1 for s in salidas_snap if s["cancelada_clima"]),
+            # Con rutas, una salida tiene una fila por celda: se cuentan salidas, no filas.
+            "vuelos_cancelados_clima": len({(s["dron"], s["k"]) for s in salidas_snap if s["cancelada_clima"]}),
             "drones_bajo_bateria_min": sum(1 for d in D if estado_post["bateria"][d] < data["Bmin"][d]),
-            "salidas_sin_bateria": sum(1 for s in salidas_snap if s.get("sin_bateria")),
+            "salidas_sin_bateria": len({(s["dron"], s["k"]) for s in salidas_snap if s.get("sin_bateria")}),
             "error_bateria_max_pct": (
                 max(abs(estado_post["bateria"][d] - snap["bateria_plan"][d]) for d in D)
                 if "bateria_plan" in snap else np.nan

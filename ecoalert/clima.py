@@ -15,6 +15,10 @@ COLUMNAS_CLIMA = ["temperatura", "humedad", "viento", "precipitacion", "presion"
 URL_HISTORICAL_FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 URL_PREVIOUS_RUNS = "https://previous-runs-api.open-meteo.com/v1/forecast"
 URL_ERA5 = "https://archive-api.open-meteo.com/v1/archive"
+# Modelo que se pide a cada API. Sin indicarlo, la API de archivo usa "best match", que combina
+# IFS HRES, ERA5 y ERA5-Land, y para estas fechas entrega la misma serie IFS HRES que la API de
+# pronóstico archivado: el clima observado quedaría igual al pronóstico. Por eso se pide ERA5.
+MODELO_POR_URL = {URL_ERA5: "era5"}
 
 
 def _clima_df_desde_hourly(hourly, sector):
@@ -152,7 +156,16 @@ def descargar_openmeteo_periodo(url, sector, inicio, fin, timezone, sufijo=""):
         "hourly": ",".join(v + sufijo for v in VARIABLES_HORARIAS),
         "timezone": timezone,
     }
+    if url in MODELO_POR_URL:
+        params["models"] = MODELO_POR_URL[url]
     response = requests.get(url, params=params, timeout=60)
+    if 400 <= response.status_code < 500 and response.status_code != 429:
+        # Error en la consulta (no de conexión ni de límite): se informa el motivo que da la API.
+        try:
+            motivo = response.json().get("reason", response.text)
+        except ValueError:
+            motivo = response.text
+        raise ValueError(f"Open-Meteo rechazó la consulta ({response.status_code}): {motivo}")
     response.raise_for_status()
     hourly = response.json()["hourly"]
     if sufijo:
@@ -262,9 +275,33 @@ def _agregar_riesgo(clima, sectores_df):
     )
 
 
+def _puntos_clima(sectores_df):
+    """Un punto por grupo de celdas que comparten serie climática (centro del grupo)."""
+    puntos = sectores_df.groupby("punto_clima", as_index=False).agg(lat=("lat", "mean"), lon=("lon", "mean"))
+    return puntos.rename(columns={"punto_clima": "sector_id"})
+
+
+def _expandir_a_celdas(clima_puntos, sectores_df):
+    mapa = sectores_df[["sector_id", "punto_clima"]]
+    return (
+        mapa.merge(clima_puntos.rename(columns={"sector_id": "punto_clima"}), on="punto_clima")
+        .drop(columns="punto_clima")
+        .sort_values(["datetime", "sector_id"])
+        .reset_index(drop=True)
+    )
+
+
 def construir_clima_df(sectores_df, config, usar_openmeteo=True):
     """Devuelve (pronóstico, clima observado, fuente), ambos con riesgo climático por sector y hora."""
-    clima_df, clima_obs_df, fuente = cargar_clima_punto_en_el_tiempo(sectores_df, config, usar_openmeteo)
+    if "punto_clima" in sectores_df.columns and sectores_df["punto_clima"].notna().all():
+        # Grilla: el clima se consulta por grupo de celdas (resolución similar a la de los modelos
+        # de Open-Meteo) y se replica en las celdas del grupo.
+        puntos = _puntos_clima(sectores_df)
+        clima_p, obs_p, fuente = cargar_clima_punto_en_el_tiempo(puntos, config, usar_openmeteo)
+        clima_df, clima_obs_df = _expandir_a_celdas(clima_p, sectores_df), _expandir_a_celdas(obs_p, sectores_df)
+        clima_df.attrs = clima_p.attrs
+    else:
+        clima_df, clima_obs_df, fuente = cargar_clima_punto_en_el_tiempo(sectores_df, config, usar_openmeteo)
 
     # Verificación de horizonte disponible, para el pronóstico y el observado.
     horas_necesarias = config["K_SIM"] + config["HORIZON"]

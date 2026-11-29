@@ -362,7 +362,10 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
         "L": L,
         "C": {r.hub_id: int(r.capacidad) for _, r in hubs_df.iterrows()},
         "Delta": config["DELTA_MIN"],
-        "BigM": config["BIG_M"],
+        # La M de las restricciones de tiempo sin monitoreo debe superar el mayor valor que puede
+        # tomar esa variable en el horizonte; si no, una celda sin visitar por varios días (por
+        # ejemplo, fuera del alcance de la flota) vuelve infactible el modelo.
+        "BigM": max(config["BIG_M"], max(estado["age"].values()) + (HORIZON + 1) * config["DELTA_MIN"]),
         "lam": config["LAMBDA_TRAVEL"],
         "mu": config["MU_SLACK"],
         "eta_batt": config["ETA_BATTERY_DEFICIT"],
@@ -376,3 +379,78 @@ def construir_data_k(k, estado, sectores_df, hubs_df, drones_df, nodes_df, dist_
         "priority_threshold": config["PRIORITY_THRESHOLD"],
         "min_salida": min_salida_k,
     }
+
+
+def agregar_parametros_rutas(data, rutas, estado, config):
+    """
+    Agrega a data los parámetros por (dron, ruta, hora) para resolver_ecoa_alert_rutas, con la
+    misma lógica que las salidas a un sector: factibilidad física (autonomía, viento y lluvia en
+    todas las celdas de la ruta y en la estación), energía con el viento máximo de la ruta, batería
+    mínima de salida (urgente si alguna celda es urgente o tiene deuda base) y costo de la salida.
+    """
+    data = dict(data)
+    drones_idx = data["drones_df"].set_index("drone_id")
+    Tm = data["Tm"]
+    R, info_ruta = {}, {}
+    flyOK, energy, cost, min_salida, tiempo = {}, {}, {}, {}, {}
+    rutas_por_celda = {(g, t): [] for g in data["G"] for t in Tm}
+
+    for d, lista in rutas.items():
+        drow = drones_idx.loc[d]
+        h = drow["hub_base"]
+        speed, autonomy = float(drow["velocidad_kmh"]), float(drow["autonomia_min"])
+        base_cons = float(drow["consumo_base_por_km"])
+        b0 = float(estado["bateria"][d])
+        R[d] = [r["ruta_id"] for r in lista]
+        for r in lista:
+            rid = r["ruta_id"]
+            info_ruta[rid] = {**r, "dron": d, "hub": h}
+            tiempo_min = 60.0 * r["dist_km"] / speed
+            for t in Tm:
+                nodos = r["celdas"] + [h]
+                viento = max(data["clima_node"][(n, t)]["viento"] for n in nodos)
+                precip = max(data["clima_node"][(n, t)]["precipitacion"] for n in nodos)
+                consumo = base_cons * r["dist_km"] * (1.0 + 0.018 * viento) * 1.08
+                urgente = any(
+                    data["w"][(g, t)] >= config["URGENT_PRIORITY_THRESHOLD"]
+                    or data["priority_components"][(g, t)]["age_min"] >= config["DEUDA_OPERACIONAL_MIN"]
+                    for g in r["celdas"]
+                )
+                m = config["BATERIA_MIN_SALIDA_URGENTE"] if urgente else config["BATERIA_MIN_SALIDA_NORMAL"]
+                ok = (
+                    tiempo_min <= 0.95 * autonomy
+                    and viento <= config["MAX_WIND_KMH"]
+                    and precip <= config["MAX_PRECIP_MM"]
+                )
+                if t == 0:
+                    ok = (
+                        ok and b0 >= m and b0 - consumo >= config["BATERIA_RESERVA_POST_MISION"]
+                        and data["force_rest0"][d] == 0 and data["force_charge0"][d] == 0
+                    )
+                flyOK[(d, rid, t)] = 1 if ok else 0
+                energy[(d, rid, t)] = float(consumo)
+                cost[(d, rid, t)] = float(tiempo_min + data["recent_use_penalty"][d] + data["battery_penalty"][d])
+                min_salida[(d, rid, t)] = float(m)
+                tiempo[(d, rid, t)] = float(tiempo_min)
+                if ok:
+                    for g in r["celdas"]:
+                        rutas_por_celda[(g, t)].append((d, rid))
+
+    # Una celda cuenta como cubierta si alguna ruta factible pasa por ella (para urgencia y deuda).
+    coverage_count = {key: len({d for d, _ in v}) for key, v in rutas_por_celda.items()}
+    deuda = {key: (data["deuda_operacional"][key] if coverage_count[key] > 0 else 0)
+             for key in data["deuda_operacional"]}
+
+    data.update({
+        "R": R,
+        "rutas": info_ruta,
+        "rutas_por_celda": {key: [rid for _, rid in v] for key, v in rutas_por_celda.items()},
+        "flyOK_ruta": flyOK,
+        "energy_ruta": energy,
+        "cost_ruta": cost,
+        "min_salida_ruta": min_salida,
+        "tiempo_ruta": tiempo,
+        "coverage_count": coverage_count,
+        "deuda_operacional": deuda,
+    })
+    return data

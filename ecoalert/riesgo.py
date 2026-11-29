@@ -1,6 +1,7 @@
 # Riesgo histórico comunal desde registros CONAF y construcción de sectores de monitoreo,
 # desde el mapa de amenaza o, en backtest, desde igniciones anteriores a la temporada evaluada.
 
+import hashlib
 import re
 import time
 import unicodedata
@@ -287,35 +288,86 @@ def evaluar_fuga_capas(t0, config):
 
 def construir_sectores(conaf_riesgo_df, config=CONFIG):
     """
-    Construye los sectores de monitoreo según el modo de ejecución.
+    Construye los sectores de monitoreo (o las celdas, si REPRESENTACION = "grilla") según el
+    modo de ejecución. Las celdas usan el mapa de amenaza y la densidad de igniciones previas
+    (ver grilla.construir_celdas), tanto en operación como en backtest.
 
-    - Backtest con registro de igniciones: sectores y riesgo desde igniciones anteriores a la
-      temporada de T0; se guardan en ESCENARIO_DIR/sectores_backtest_<temporada>.csv.
-    - En otro caso: sectores desde el mapa de amenaza; se guardan en ESCENARIO_DIR/sectores.csv
-      y, si existen, se leen desde ahí para no repetir K-means ni geocodificación.
+    - Backtest con registro de igniciones: riesgo desde igniciones anteriores a la temporada de
+      T0; se guardan en ESCENARIO_DIR/<sectores|celdas>_backtest_<temporada>_<huella>.csv.
+    - Operación con grilla: celdas en ESCENARIO_DIR/celdas_<huella>.csv.
+    - Operación con sectores: sectores desde el mapa de amenaza en ESCENARIO_DIR/sectores.csv.
+    Si el archivo existe, se lee desde ahí para no repetir K-means ni geocodificación.
     """
     capa_riesgo = cargar_capa_riesgo(
         MAPA_RIESGO_PATH, CONFIG_MAPA["BBOX_OPERATIVO"],
         CONFIG_MAPA["CRS_METRICO"], CONFIG_MAPA["SCORE_GRID_CODE"],
     )
-    igniciones_hist = cargar_igniciones(IGNICIONES_PATH)
+    igniciones_hist = cargar_igniciones(IGNICIONES_PATH, config)
     usar_congelado = config["USAR_ESCENARIO_CONGELADO"]
+    grilla = config.get("REPRESENTACION", "sectores") == "grilla"
+    prefijo = "celdas" if grilla else "sectores"
     advertencias = []
     posible_fuga = False
+
+    def huella_de(igniciones):
+        """
+        Huella de los insumos de las celdas o sectores guardados. Forma parte del nombre del
+        archivo, así que un cambio en las igniciones, en los parámetros o en el código de la
+        grilla genera un archivo nuevo en vez de reutilizar uno construido con otros insumos.
+        """
+        h = hashlib.sha1()
+        if igniciones is not None:
+            h.update(pd.util.hash_pandas_object(
+                igniciones[["ignicion_id", "lat", "lon"]], index=False).values.tobytes())
+        if grilla:
+            import inspect
+            from ecoalert import grilla as modulo_grilla
+            h.update(inspect.getsource(modulo_grilla).encode())
+            h.update(repr(sorted(CONFIG_MAPA.items())).encode())
+            h.update(repr([config[k] for k in ("RADIO_DETECCION_M", "CELDAS_POR_PUNTO_CLIMA")]).encode())
+        return h.hexdigest()[:8]
 
     if config["MODO"] == "backtest" and igniciones_hist is not None:
         corte = inicio_temporada(obtener_t0(config))
         temporada = f"{corte.year}-{corte.year + 1}"
-        sectores_path = ESCENARIO_DIR / f"sectores_backtest_{temporada}.csv"
+        previas = igniciones_hist[igniciones_hist["inicio"] < corte]
+        # La huella de las igniciones previas forma parte del nombre: si el registro cambia
+        # (por ejemplo, con o sin GOES), los sectores se reconstruyen en vez de reutilizarse.
+        huella = huella_de(previas)
+        sectores_path = ESCENARIO_DIR / f"{prefijo}_backtest_{temporada}_{huella}.csv"
         if usar_congelado and sectores_path.exists():
             sectores_df = pd.read_csv(sectores_path)
         else:
-            sectores_df = construir_sectores_desde_igniciones(igniciones_hist[igniciones_hist["inicio"] < corte])
+            if grilla:
+                from ecoalert.grilla import construir_celdas
+                sectores_df = construir_celdas(capa_riesgo, igniciones_previas=previas, config=config)
+            else:
+                sectores_df = construir_sectores_desde_igniciones(previas)
             ESCENARIO_DIR.mkdir(parents=True, exist_ok=True)
             sectores_df.to_csv(sectores_path, index=False)
-        fuente_riesgo = f"igniciones anteriores a {corte.date()} (temporada evaluada {temporada})"
+        fuente_riesgo = (
+            f"mapa de amenaza SENAPRED 2014-2019 + igniciones anteriores a {corte.date()} "
+            f"(temporada evaluada {temporada})" if grilla
+            else f"igniciones anteriores a {corte.date()} (temporada evaluada {temporada})"
+        )
+    elif grilla:
+        # Operación con grilla: mapa de amenaza + densidad de todo el registro de igniciones.
+        sectores_path = ESCENARIO_DIR / f"{prefijo}_{huella_de(igniciones_hist)}.csv"
+        if usar_congelado and sectores_path.exists():
+            sectores_df = pd.read_csv(sectores_path)
+        else:
+            from ecoalert.grilla import construir_celdas
+            sectores_df = construir_celdas(capa_riesgo, igniciones_previas=igniciones_hist, config=config)
+            if usar_congelado:
+                ESCENARIO_DIR.mkdir(parents=True, exist_ok=True)
+                sectores_df.to_csv(sectores_path, index=False)
+        fuente_riesgo = (
+            "mapa de amenaza SENAPRED 2014-2019"
+            + (f" + igniciones registradas hasta {igniciones_hist['inicio'].max().date()}"
+               if igniciones_hist is not None else "")
+        )
     else:
-        sectores_path = ESCENARIO_DIR / "sectores.csv"
+        sectores_path = ESCENARIO_DIR / f"{prefijo}.csv"
         if usar_congelado and sectores_path.exists():
             sectores_df = pd.read_csv(sectores_path)
             fuente_riesgo = f"escenario congelado ({sectores_path.parent.name}/{sectores_path.name})"
